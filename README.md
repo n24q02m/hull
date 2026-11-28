@@ -108,6 +108,13 @@ Mode is a config state (`[server] auth` in `~/.hull/config.toml`):
 Token hashes are scrypt (`hull token hash`). Wrong token → `401`; disabled
 user → `403`; over-limit → `429`.
 
+Tools read the caller with `current_user()`. A tool that runs as a background
+task (the MCP tasks extension) runs as the caller who submitted it, and the
+task belongs to that caller: another user's `tasks/get` or `tasks/cancel` for
+its id gets "not found". While a `token` or `multi` listener is serving,
+`current_user()` raises `IdentityNotBoundError` when no caller is bound,
+instead of falling back to the shared `default` namespace.
+
 ## Quick start
 
 ```bash

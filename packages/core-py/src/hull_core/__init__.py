@@ -7,7 +7,7 @@ try:
 except PackageNotFoundError:  # package not installed (e.g. running from source tree)
     __version__ = "0.0.0+unknown"
 
-from hull_core.auth.context import AuthContext, current_user
+from hull_core.auth.context import AuthContext, IdentityNotBoundError, current_user, require_bound_identity
 from hull_core.auth.middleware import Authenticator
 from hull_core.auth.tokens import hash_token, verify_token
 from hull_core.auth.users import User, UserLimits, UsersError, load_users
@@ -35,6 +35,7 @@ __all__ = [
     "HullDatabase",
     "KeyPool",
     "HullSettings",
+    "IdentityNotBoundError",
     "ModelCell",
     "NamedAccountRegistry",
     "PoolExhaustedError",
@@ -49,6 +50,7 @@ __all__ = [
     "load_users",
     "migrate_legacy_data_dir",
     "n24q02m_base_dir",
+    "require_bound_identity",
     "resolve_model_cells",
     "resolve_profile",
     "validate_account_alias",

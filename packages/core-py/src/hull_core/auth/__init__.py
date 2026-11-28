@@ -7,7 +7,14 @@ from hull_core.auth.bundled_client import (
     resolve_bundled_client,
     token_client_mismatch,
 )
-from hull_core.auth.context import AuthContext, current_user, reset_current_user, set_current_user
+from hull_core.auth.context import (
+    AuthContext,
+    IdentityNotBoundError,
+    current_user,
+    require_bound_identity,
+    reset_current_user,
+    set_current_user,
+)
 from hull_core.auth.middleware import Authenticator, AuthOutcome
 from hull_core.auth.tokens import TokenHashError, hash_token, verify_token
 from hull_core.auth.users import (
@@ -25,6 +32,7 @@ __all__ = [
     "Authenticator",
     "BundledClientSpec",
     "HullAuthMiddleware",
+    "IdentityNotBoundError",
     "ResolvedClient",
     "TokenHashError",
     "User",
@@ -35,6 +43,7 @@ __all__ = [
     "find_user_by_token",
     "hash_token",
     "load_users",
+    "require_bound_identity",
     "reset_current_user",
     "resolve_bundled_client",
     "set_current_user",

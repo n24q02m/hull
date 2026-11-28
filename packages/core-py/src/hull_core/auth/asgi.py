@@ -5,6 +5,15 @@ list) and publishes :class:`AuthContext` via the module contextvar so tools
 can scope storage access per user. Rejections are JSON:
 ``401`` (missing/invalid token), ``403`` (disabled user), ``429`` (over limit).
 
+In ``token`` and ``multi`` mode the identity is also published as the
+request's authenticated user (``scope["user"]``), as an access token from
+:func:`~hull_core.auth.context.identity_access_token`. That is the identity the
+MCP layer sees: the tasks extension scopes and snapshots a background task by
+it, and the transport binds each session to it. The same middleware holds
+:func:`~hull_core.auth.context.require_bound_identity` for its app's lifespan,
+so for as long as an authenticated listener serves, code that finds no identity
+bound fails instead of falling back to the local one.
+
 ``public_paths`` is an exact-match allow-list of request paths that skip
 authentication (e.g. an unauthenticated ``/health`` probe). Those requests run
 with no identity bound, so a public route must never touch per-user state.
@@ -22,7 +31,7 @@ import json
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 
-from hull_core.auth.context import set_current_user, reset_current_user
+from hull_core.auth.context import identity_access_token, require_bound_identity, set_current_user, reset_current_user
 from hull_core.auth.middleware import Authenticator
 
 _STATUS_TEXT = {
@@ -46,6 +55,11 @@ class HullAuthMiddleware:
         self.public_paths = frozenset(public_paths)
 
     async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001
+        if scope["type"] == "lifespan" and self.authenticator.mode != "no-auth":
+            with require_bound_identity():
+                await self.app(scope, receive, send)
+            return
+
         if scope["type"] != "http" or scope.get("path") in self.public_paths:
             await self.app(scope, receive, send)
             return
@@ -67,6 +81,13 @@ class HullAuthMiddleware:
             # null identity into the contextvar for the rest of the request.
             await self._reject(send, 500, "authenticator returned no context")
             return
+
+        if context.mode != "no-auth":
+            from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+            from starlette.authentication import AuthCredentials
+
+            scope["user"] = AuthenticatedUser(identity_access_token(context))
+            scope["auth"] = AuthCredentials([])
 
         token = set_current_user(context)
         try:

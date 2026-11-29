@@ -134,6 +134,9 @@ dev = [
     "openrouter>=1.3.0,<2.0.0",
     "dspy>=3.5.0,<3.6.0",
     "tach>=0.35.0,<1.0.0",
+    # Task-worker identity tests drive a real SEP-2663 task (TasksExtension,
+    # Docket worker, call_tool_task) through the HTTP app.
+    "fastmcp[tasks]>=4.2.2,<5",
 ]
 
 [tool.uv]

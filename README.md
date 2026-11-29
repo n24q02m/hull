@@ -111,9 +111,14 @@ user → `403`; over-limit → `429`.
 Tools read the caller with `current_user()`. A tool that runs as a background
 task (the MCP tasks extension) runs as the caller who submitted it, and the
 task belongs to that caller: another user's `tasks/get` or `tasks/cancel` for
-its id gets "not found". While a `token` or `multi` listener is serving,
-`current_user()` raises `IdentityNotBoundError` when no caller is bound,
-instead of falling back to the shared `default` namespace.
+its id gets "not found". A task that starts more than an hour after it was
+submitted no longer runs as that caller. Inside a `token` or `multi`
+listener (its requests, its lifespan, and the tasks it runs), and in a plain
+thread while such a listener is serving, `current_user()` raises
+`IdentityNotBoundError` when no caller is bound, instead of falling back to the
+shared `default` namespace. The bearer, `Cookie` and `Proxy-Authorization`
+headers are dropped once the request is authenticated, so a task never stores
+them.
 
 ## Quick start
 

@@ -8,8 +8,9 @@ the restore step does and check what :func:`current_user` resolves.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from pathlib import Path
 from typing import TypeVar
 
@@ -94,9 +95,17 @@ def test_identity_token_is_not_a_credential(tmp_path: Path) -> None:
     assert token.subject == "alice"
     assert token.claims["sub"] == "alice"
     assert token.scopes == []
-    assert token.expires_at is None
     outcome = Authenticator(settings, load_users(users)).authenticate(f"Bearer {token.token}")
     assert outcome.status == 401
+
+
+def test_identity_token_expires_an_hour_after_it_is_minted() -> None:
+    before = int(time.time())
+    token = identity_access_token(ALICE)
+    after = int(time.time())
+
+    assert token.expires_at is not None
+    assert before + 3600 <= token.expires_at <= after + 3600
 
 
 def test_identity_survives_the_snapshot_round_trip() -> None:
@@ -161,6 +170,28 @@ def test_hold_is_reference_counted() -> None:
         with pytest.raises(IdentityNotBoundError):
             current_user()
     assert current_user() == AuthContext.local()
+
+
+def test_unauthenticated_listener_keeps_the_local_identity_beside_an_authenticated_one() -> None:
+    from hull_core.auth.context import listener_scope
+
+    def in_listener(authenticated: bool) -> Callable[[], str]:
+        def run() -> str:
+            with listener_scope(authenticated=authenticated):
+                try:
+                    return current_user().uid
+                except IdentityNotBoundError:
+                    return "refused"
+
+        return run
+
+    with require_bound_identity():
+        assert Context().run(in_listener(False)) == "local"
+        assert Context().run(in_listener(True)) == "refused"
+        with pytest.raises(IdentityNotBoundError):
+            Context().run(current_user)
+    assert Context().run(in_listener(False)) == "local"
+    assert Context().run(current_user) == AuthContext.local()
 
 
 def test_hold_still_resolves_a_bound_or_restored_identity() -> None:

@@ -67,6 +67,8 @@ def test_no_auth_binds_local_identity(tmp_path: Path) -> None:
 class _OkWithoutContext:
     """Authenticator that reports success but hands back no identity."""
 
+    mode = "no-auth"
+
     def authenticate(self, authz):  # noqa: ANN001, ANN003
         return SimpleNamespace(ok=True, status=None, detail="", context=None)
 
@@ -123,6 +125,8 @@ def test_public_paths_default_empty(tmp_path: Path) -> None:
 
 class _SlowAuthenticator:
     """Authenticator whose check blocks its thread as long as a real scrypt verification does."""
+
+    mode = "no-auth"
 
     def __init__(self, seconds: float) -> None:
         self.seconds = seconds

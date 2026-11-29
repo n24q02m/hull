@@ -14,19 +14,28 @@ access token minted by :func:`identity_access_token` that carries every
 bearer. The tasks extension snapshots that token at submission, derives the
 task's owner scope (``hull|<uid>``) from it, and restores it in the worker,
 where :func:`current_user` reads it back. Inside a task the restored identity
-counts only when it is the one that owns the task.
+counts only when it is the one that owns the task. The token expires an hour
+after the request that minted it, and the worker installs a snapshot's token
+only before it expires, so a task that starts or resumes later than that runs
+as nobody and :func:`current_user` raises.
 
 Falling back to :meth:`AuthContext.local` is safe only where no caller can be
-authenticated (no-auth, stdio, an in-process call). While an authenticated
-listener is serving, it holds :func:`require_bound_identity`, and a lookup that
-finds no identity raises :class:`IdentityNotBoundError` instead of handing out
-the shared ``default`` namespace.
+authenticated (no-auth, stdio, an in-process call). Each listener marks the
+contexts it runs, its requests and its lifespan along with every task the
+lifespan starts, as authenticated or not. In an authenticated listener's
+context a lookup that finds no identity raises :class:`IdentityNotBoundError`
+instead of handing out the shared ``default`` namespace; an unauthenticated
+listener's context keeps the local identity, whatever else the process serves.
+A context no listener set up (a plain thread, which starts with an empty
+context, or an executor job) cannot be told apart from another listener's, so it
+fails closed while any authenticated listener in the process is serving.
 """
 
 from __future__ import annotations
 
 import sys
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -47,8 +56,20 @@ _TOKEN_MARKER = "hull-identity:"
 _IDENTITY_CLAIM = "hull"
 _TASK_SCOPE_PREFIX = f"{_TOKEN_CLIENT_ID}|"
 
-_hold_lock = threading.Lock()
-_hold_depth = 0
+# How long a task may wait to start, or to resume after asking the client for
+# input, and still run as the caller that submitted it. One hour is how long the
+# tasks extension keeps a parked task's input state (``INPUT_TTL_SECONDS``);
+# Docket's own default execution TTL is shorter, at 15 minutes.
+_IDENTITY_TOKEN_LIFETIME_SECONDS = 3600
+
+# Whether the running context belongs to a listener that authenticates its
+# callers (True) or to one that does not (False). None: no listener set it up.
+_LISTENER_AUTHENTICATED: ContextVar[bool | None] = ContextVar("hull_listener_authenticated", default=None)
+
+# Authenticated listener scopes open anywhere in the process, consulted only
+# from a context no listener set up.
+_serving_lock = threading.Lock()
+_authenticated_serving = 0
 
 
 class IdentityNotBoundError(RuntimeError):
@@ -82,21 +103,38 @@ def reset_current_user(token: Token) -> None:
 
 
 @contextmanager
-def require_bound_identity() -> Generator[None, None, None]:
-    """Make :func:`current_user` raise, not fall back, while the block runs.
+def listener_scope(*, authenticated: bool) -> Generator[None, None, None]:
+    """Run the block as part of a listener that does or does not authenticate.
 
-    Held by an authenticated (``token`` / ``multi``) listener for as long as it
-    serves; nested and concurrent holds are counted. A host that composes its
-    own app so hull's middleware never sees the lifespan enters this itself.
+    Marks the current context, and so every task it starts, as the listener's.
+    While an authenticated scope is open anywhere in the process, a context no
+    listener set up also fails closed; scopes are counted, so nested and
+    concurrent ones are fine.
     """
-    global _hold_depth
-    with _hold_lock:
-        _hold_depth += 1
+    global _authenticated_serving
+    marker = _LISTENER_AUTHENTICATED.set(authenticated)
+    if authenticated:
+        with _serving_lock:
+            _authenticated_serving += 1
     try:
         yield
     finally:
-        with _hold_lock:
-            _hold_depth -= 1
+        if authenticated:
+            with _serving_lock:
+                _authenticated_serving -= 1
+        _LISTENER_AUTHENTICATED.reset(marker)
+
+
+@contextmanager
+def require_bound_identity() -> Generator[None, None, None]:
+    """Make :func:`current_user` raise, not fall back, while the block runs.
+
+    The scope an authenticated (``token`` / ``multi``) listener holds for its
+    lifespan and for every request. A host that composes its own app so hull's
+    middleware never sees the lifespan enters this around that lifespan itself.
+    """
+    with listener_scope(authenticated=True):
+        yield
 
 
 def identity_access_token(ctx: AuthContext) -> AccessToken:
@@ -104,7 +142,8 @@ def identity_access_token(ctx: AuthContext) -> AccessToken:
 
     The ``token`` field is a marker naming the user, never the bearer: the
     token is stored with every task snapshot, and the marker authenticates
-    nothing.
+    nothing. It expires :data:`_IDENTITY_TOKEN_LIFETIME_SECONDS` after it is
+    minted; the task worker installs a snapshot's token only before then.
     """
     from fastmcp.server.auth import AccessToken
 
@@ -112,6 +151,7 @@ def identity_access_token(ctx: AuthContext) -> AccessToken:
         token=f"{_TOKEN_MARKER}{ctx.uid}",
         client_id=_TOKEN_CLIENT_ID,
         scopes=[],
+        expires_at=int(time.time()) + _IDENTITY_TOKEN_LIFETIME_SECONDS,
         subject=ctx.uid,
         claims={
             "sub": ctx.uid,
@@ -169,8 +209,9 @@ def current_user() -> AuthContext:
     Resolution: the identity bound for this request, else the identity
     restored from the access token (inside a task, only the one that owns the
     task), else the local identity. Raises :class:`IdentityNotBoundError`
-    instead of falling back inside a task a hull identity owns, and while an
-    authenticated listener holds :func:`require_bound_identity`.
+    instead of falling back inside a task a hull identity owns, in a context an
+    authenticated listener runs, and in a context no listener set up while an
+    authenticated listener in the process is serving.
     """
     ctx = _CURRENT.get()
     if ctx is not None:
@@ -191,7 +232,10 @@ def current_user() -> AuthContext:
                 f"task {task.task_id} belongs to {task.task_scope!r} but its caller identity was not restored"
             )
 
-    if _hold_depth:
+    authenticated = _LISTENER_AUTHENTICATED.get()
+    if authenticated is None:
+        authenticated = _authenticated_serving > 0
+    if authenticated:
         raise IdentityNotBoundError(
             "no caller identity is bound and an authenticated listener is serving; "
             "the local identity is not a safe fallback here"

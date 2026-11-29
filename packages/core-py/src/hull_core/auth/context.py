@@ -56,10 +56,15 @@ _TOKEN_MARKER = "hull-identity:"
 _IDENTITY_CLAIM = "hull"
 _TASK_SCOPE_PREFIX = f"{_TOKEN_CLIENT_ID}|"
 
-# How long after the submitting request a task still runs as its caller. The
-# clock starts at submission: a task that starts, or resumes after asking the
-# client for input, any later fails closed. One hour is how long the tasks
-# extension keeps a parked task's input state (``INPUT_TTL_SECONDS``).
+# The longest a task still runs as its caller after the submitting request.
+# The clock starts at submission: a task that starts, or resumes after asking
+# the client for input, any later fails closed. One hour is how long the tasks
+# extension keeps a parked task's input state (``INPUT_TTL_SECONDS``). The
+# extension keeps the snapshot that carries this token for Docket's
+# ``execution_ttl`` plus 15 minutes (30 minutes by default), and each
+# ``tasks/get`` extends it. A task that starts or resumes after its snapshot
+# has expired has no caller bound and fails closed the same way, so for a task
+# nobody polls the limit is that shorter one.
 _IDENTITY_TOKEN_LIFETIME_SECONDS = 3600
 
 # Whether the running context belongs to a listener that authenticates its

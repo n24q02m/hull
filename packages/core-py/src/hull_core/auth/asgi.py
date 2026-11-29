@@ -62,8 +62,10 @@ _STATUS_TEXT = {
 # this also caps the scrypt memory held at once to 4 x 32 MiB.
 _VERIFY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hull-auth")
 
-# Request headers that carry a credential, the same set FastMCP's
-# ``get_http_headers`` leaves out unless asked for every header.
+# Request headers that carry a credential: the credential headers among those
+# FastMCP's ``get_http_headers`` leaves out by default. The task snapshot asks
+# for every header, so any other header (``x-api-key``, for example) still
+# reaches it.
 _CREDENTIAL_HEADERS = frozenset({b"authorization", b"proxy-authorization", b"cookie"})
 
 

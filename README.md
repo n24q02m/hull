@@ -120,6 +120,26 @@ shared `default` namespace. The bearer, `Cookie` and `Proxy-Authorization`
 headers are dropped once the request is authenticated, so a task never stores
 them.
 
+A host that wraps its app in `HullAuthMiddleware` and mounts it in its own
+Starlette app runs the inner app's lifespan itself, because a `Mount` does not
+pass the lifespan on. The middleware wraps the inner app's
+`router.lifespan_context` when it is constructed, so construct it first and
+read that attribute afterwards:
+
+```python
+auth_app = HullAuthMiddleware(inner, authenticator)
+app = Starlette(lifespan=inner.router.lifespan_context, routes=[Mount("/", auth_app)])
+```
+
+Building the middleware inside the `Starlette(...)` call, after
+`lifespan=inner.router.lifespan_context`, reads the attribute before the
+middleware wraps it, since arguments are evaluated left to right. The lifespan
+and the tasks it starts then belong to no listener and get the local identity
+whenever no authenticated request is in flight. The middleware also cannot find
+the lifespan when another wrapper without a `.router` sits between it and the
+Starlette app. In either case, enter `require_bound_identity()` around the
+lifespan yourself.
+
 ## Quick start
 
 ```bash

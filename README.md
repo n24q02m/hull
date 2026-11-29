@@ -112,7 +112,9 @@ Tools read the caller with `current_user()`. A tool that runs as a background
 task (the MCP tasks extension) runs as the caller who submitted it, and the
 task belongs to that caller: another user's `tasks/get` or `tasks/cancel` for
 its id gets "not found". A task that starts more than an hour after it was
-submitted no longer runs as that caller. Inside a `token` or `multi`
+submitted no longer runs as that caller. When no client polls the task with
+`tasks/get`, the limit is how long the tasks extension keeps the task's
+snapshot (30 minutes by default). Inside a `token` or `multi`
 listener (its requests, its lifespan, and the tasks it runs), and in a plain
 thread while such a listener is serving, `current_user()` raises
 `IdentityNotBoundError` when no caller is bound, instead of falling back to the

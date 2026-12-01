@@ -495,6 +495,11 @@ def test_candidates_status_out_ok_rows():
             "open_medical_llm",
             ("openlifescienceai/results", "2025-01-29", "openai/gpt-4-0314", "openai/gpt-3.5-turbo-1106", "2026-11-20"),
         ),
+        (
+            "rerank",
+            "air_bench",
+            ("AIR-Bench/leaderboard", "AIR-Bench/eval_results", "AIR-Bench_24.05", "2026-12-01"),
+        ),
     ],
 )
 def test_board_without_servable_rows_is_recorded_gap_without_fetch(profile, board, evidence):

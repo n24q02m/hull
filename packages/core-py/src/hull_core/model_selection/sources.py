@@ -55,7 +55,7 @@ OR_BENCH_URL = "https://openrouter.ai/benchmarks/{bench}"
 # requires a Pro subscription" on /api/v2/language/models but 200 on /free
 # (verified 2026-10-08). Same row shape; capability indexes ride along.
 AA_MODELS_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
-AA_DECISION_INDEX_V21_URL = "https://artificialanalysis.ai/api/v2/decision/models"
+AA_DECISION_INDEX_V21_URL = "https://artificialanalysis.ai/api/v2/language/decision"
 # 2026-10-07: the DontPlanToEnd/UGI-Leaderboard DATASET went gated (401
 # anonymous); the author's space ships the same leaderboard as CSV with a
 # richer schema ("author/model_name", "UGI <trophy>") — still public.
@@ -110,20 +110,33 @@ GAIA_RESULTS_URL = (
     "https://huggingface.co/datasets/gaia-benchmark/results_public/"
     "resolve/refs%2Fconvert%2Fparquet/2023/test/0000.parquet"
 )
-# 11/2026 leaderboard endpoints (each parser is a pure function with fixture tests).
-S1MB_URL = "https://huggingface.co/spaces/system-one/s1mb/raw/main/data/leaderboard.json"
-SYSTEM_ONE_BENCH_URL = "https://huggingface.co/spaces/system-one/system-one-bench/raw/main/data/leaderboard.json"
-RTEB_HOLDOUT_URL = "https://huggingface.co/spaces/mteb/leaderboard/raw/main/rteb_holdout.json"
-MTEB_V2_URL = "https://huggingface.co/spaces/mteb/leaderboard/raw/main/mteb_v2.json"
-VIDORE_V3_URL = "https://huggingface.co/spaces/vidore/vidore-leaderboard/raw/main/vidore_v3.json"
-MTEB_V2_CROSSENCODER_URL = "https://huggingface.co/spaces/mteb/leaderboard/raw/main/mteb_v2_crossencoder.json"
-AIR_BENCH_URL = "https://huggingface.co/spaces/AIR-Bench/leaderboard/raw/main/air_bench_rerank.json"
-EPOCH_ECI_CSV_URL = "https://epoch.ai/data/epoch_capabilities_index.csv"
-LIVEBENCH_V2_URL = "https://livebench.ai/table_data.json"
-SCALE_SEAL_URL = "https://scale.com/leaderboard/api/v1/leaderboards/overall"
-SCALE_AGENTIC_URL = "https://scale.com/leaderboard/api/v1/leaderboards/agentic"
-VECTARA_HHEM_CSV_URL = "https://huggingface.co/datasets/vectara/hallucination_leaderboard/raw/main/results.csv"
-OPENVLM_URL = "https://opencompass.openxlab.space/utils/OpenVLM.json"
+# 11/2026 live-verified leaderboard endpoints (probed 2026-12-01; each parser
+# is a pure function with fixture tests matching the real upstream schema).
+S1MB_URL = "https://hotchpotch-s1mb-leaderboard.hf.space/api/display"
+SYSTEM_ONE_BENCH_URL = "https://systemonebench.dev/results.json"
+SYSTEM_ONE_BENCH_META_URL = "https://systemonebench.dev/meta.json"
+RTEB_HOLDOUT_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28beta%29/scores"
+MTEB_V2_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/MTEB%28Multilingual%2C%20v2%29/scores"
+VIDORE_V3_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/ViDoRe%28v3%29/scores"
+MTEB_V2_CROSSENCODER_URL = (
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/ViDoRe%28v3.1%2C%20reranking%29/scores"
+)
+EPOCH_ECI_CSV_URL = "https://epoch.ai/data/eci_scores.csv"
+LIVEBENCH_V2_HOME_URL = "https://livebench.ai/"
+LIVEBENCH_V2_DEFAULT_RELEASE = "20261106"
+LIVEBENCH_V2_TABLE_URL = "https://livebench.ai/data/{release}/table.csv"
+LIVEBENCH_V2_CATEGORIES_URL = "https://livebench.ai/data/{release}/categories.json"
+LIVEBENCH_V2_URL = LIVEBENCH_V2_TABLE_URL.format(release=LIVEBENCH_V2_DEFAULT_RELEASE)
+SCALE_LEADERBOARD_URL = "https://scale.com/leaderboard/{board}"
+SCALE_SEAL_BOARDS = ("hle-diamond", "multichallenge", "prbench", "hss")
+SCALE_AGENTIC_BOARDS = ("mcp_atlas", "swe_bench_pro_public_v2", "swe-atlas", "rli")
+SCALE_SEAL_URL = SCALE_LEADERBOARD_URL.format(board=SCALE_SEAL_BOARDS[0])
+SCALE_AGENTIC_URL = SCALE_LEADERBOARD_URL.format(board=SCALE_AGENTIC_BOARDS[0])
+VECTARA_HHEM_CSV_URL = "https://raw.githubusercontent.com/vectara/hallucination-leaderboard/main/README.md"
+VECTARA_HHEM_COMMIT_URL = (
+    "https://api.github.com/repos/vectara/hallucination-leaderboard/commits?path=README.md&per_page=1"
+)
+OPENVLM_URL = "http://opencompass.openxlab.space/assets/OpenVLM.json"
 
 TAU2_BENCHES = ("tau2-bench-airline", "tau2-bench-retail", "tau2-bench-telecom", "tau2-bench-banking")
 BRIDGE_MODES = ("Zero-Shot", "Few-Shot", "CoT")
@@ -1666,8 +1679,96 @@ class AaDecisionIndexV21Source(_BaseSource):
         return records
 
 
+_MTEB_VARIANT_SUFFIX = re.compile(r"\s*\([^)]*\)\s*$")
+_LIVEBENCH_JS_RE = re.compile(r'src="([^"]*static/js/main\.[^"]+\.js)"')
+_LIVEBENCH_RELEASE_LIST_RE = re.compile(r'\[(?:"202[6-9]\d{4}",?\s*)+\]')
+_LIVEBENCH_RELEASE_ITEM_RE = re.compile(r'"(202[6-9]\d{4})"')
+_SCALE_MODEL_RE = re.compile(r'data-model-name="true"[^>]*>([^<]+)</p>')
+_SCALE_SCORE_RE = re.compile(
+    r'<span class="text-ink">([0-9.]+)</span>'
+    r'(?:<span class="text-neutral-600">±(?:<!--\s*-->)?([0-9.]+)</span>)?'
+)
+_SCALE_HARNESS_RE = re.compile(r"\s*\([^)]*(?:mcp-atlas|claude code|swe-agent|codex|agent)[^)]*\)", re.I)
+_SCALE_EFFORT_RE = re.compile(r"\s+(?:xhigh|high|medium|low|max)\s*$", re.I)
+_OPENVLM_DEFAULT_BENCH = (
+    "MMBench_V11",
+    "MMStar",
+    "MMMU_VAL",
+    "MathVista",
+    "OCRBench",
+    "AI2D",
+    "HallusionBench",
+    "MMVet",
+)
+
+
 def _parse_s1mb_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse S1MB decision benchmark JSON."""
+    """Parse S1MB ``/api/display`` snapshot (or flat fallback) into 0-100 scores."""
+    if isinstance(data, dict) and isinstance(data.get("payload"), dict):
+        payload = data["payload"]
+        models = payload.get("models") or []
+        benchmarks = payload.get("benchmarks") or []
+        categories = payload.get("categories") or []
+        results = payload.get("results") or []
+        version = str(data.get("generatedAt") or "")[:10] or None
+        en_cat = next((c for c in categories if isinstance(c, dict) and c.get("id") == "english-v1"), None)
+        en_benches = set(en_cat.get("benchmarks") or []) if en_cat else set()
+        bench_ids = [b.get("id") if isinstance(b, dict) else str(b) for b in benchmarks]
+        min_tasks = max(1, len(en_benches) // 2) if en_benches else 1
+
+        sums: dict[int, float] = {}
+        cnts: dict[int, int] = {}
+        for res in results:
+            if not isinstance(res, dict) or res.get("status") != "complete":
+                continue
+            scoring = res.get("scoring")
+            if isinstance(scoring, dict) and scoring.get("eligible") is False:
+                continue
+            b_idx = res.get("benchmark")
+            b_name = bench_ids[b_idx] if isinstance(b_idx, int) and 0 <= b_idx < len(bench_ids) else None
+            if en_benches and b_name not in en_benches:
+                continue
+            m_idx = res.get("model")
+            if not isinstance(m_idx, int) or not (0 <= m_idx < len(models)):
+                continue
+            metrics = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
+            sc = _float(metrics.get("baseline_adjusted_score"))
+            if sc is None:
+                sc = _float(metrics.get("balanced_accuracy"))
+            if sc is None:
+                sc = _float(metrics.get("accuracy"))
+            if sc is None:
+                continue
+            sums[m_idx] = sums.get(m_idx, 0.0) + sc
+            cnts[m_idx] = cnts.get(m_idx, 0) + 1
+
+        best: dict[str, tuple[float, SourceRecord]] = {}
+        for m_idx, total in sums.items():
+            n = cnts[m_idx]
+            if n < min_tasks:
+                continue
+            raw_entry = models[m_idx]
+            entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+            raw_meta_model = entry.get("model")
+            meta_model: dict[str, Any] = raw_meta_model if isinstance(raw_meta_model, dict) else {}
+            name = str(meta_model.get("id") or entry.get("run_id") or "").strip()
+            key = slugify(name)
+            if not key:
+                continue
+            mean = total / n
+            score = round(mean * 100.0, 4) if mean <= 1.0 else round(mean, 4)
+            rec = SourceRecord(
+                key=key,
+                name=name,
+                score=score,
+                board_version=version,
+                raw={"n_benchmarks": n, "run_id": entry.get("run_id")},
+            )
+            prev = best.get(key)
+            if prev is None or score > prev[0]:
+                best[key] = (score, rec)
+        return {k: rec for k, (_, rec) in best.items()}
+
     return _parse_json_board(
         data,
         score_keys=("s1mb_score", "balanced_accuracy", "score", "accuracy", "overall"),
@@ -1675,17 +1776,53 @@ def _parse_s1mb_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class S1MBSource(_BaseSource):
-    """System One Memory/Decision Benchmark (S1MB) leaderboard."""
+    """System One Mosaic Benchmark (S1MB) leaderboard via HF Space ``/api/display``."""
 
     name = "s1mb"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_s1mb_json(_get_json(S1MB_URL))
+        data = _get_json(S1MB_URL)
+        if isinstance(data, dict) and data.get("generatedAt"):
+            self.board_updated_at = str(data["generatedAt"])[:10] or None
+        return _parse_s1mb_json(data)
 
 
-def _parse_system_one_bench_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse SystemOne-Bench decision leaderboard JSON."""
+def _parse_system_one_bench_json(data: Any, *, meta: dict[str, Any] | None = None) -> dict[str, SourceRecord]:
+    """Parse ``systemonebench.dev/results.json`` (with optional ``meta.json``) into 0-100 accuracy scores."""
+    if isinstance(data, dict) and any(isinstance(v, dict) and isinstance(v.get("all"), dict) for v in data.values()):
+        raw_models = meta.get("models") if isinstance(meta, dict) else None
+        meta_models: dict[str, Any] = raw_models if isinstance(raw_models, dict) else {}
+        best: dict[str, tuple[float, SourceRecord]] = {}
+        for run_key, payload in data.items():
+            if not isinstance(payload, dict):
+                continue
+            all_block = payload.get("all")
+            if not isinstance(all_block, dict):
+                continue
+            acc = _float(all_block.get("acc"))
+            if acc is None:
+                continue
+            score = round(acc * 100.0, 4) if 0.0 <= acc <= 1.0 else round(acc, 4)
+            raw_info = meta_models.get(run_key)
+            info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+            raw_slug = str(info.get("slug") or "").split(":", 1)[0].strip()
+            name = raw_slug or str(info.get("label") or run_key).strip()
+            key = slugify(name)
+            if not key:
+                continue
+            run_date = str(info.get("run") or "")[:10] or None
+            rec = SourceRecord(
+                key=key,
+                name=name,
+                score=score,
+                raw={"run_key": run_key, "run_date": run_date, "all": all_block},
+            )
+            prev = best.get(key)
+            if prev is None or score > prev[0]:
+                best[key] = (score, rec)
+        return {k: rec for k, (_, rec) in best.items()}
+
     return _parse_json_board(
         data,
         score_keys=("system_one_score", "overall", "score", "accuracy"),
@@ -1693,17 +1830,92 @@ def _parse_system_one_bench_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class SystemOneBenchSource(_BaseSource):
-    """SystemOne-Bench decision leaderboard."""
+    """SystemOne-Bench decision leaderboard (``systemonebench.dev``)."""
 
     name = "system_one_bench"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_system_one_bench_json(_get_json(SYSTEM_ONE_BENCH_URL))
+        data = _get_json(SYSTEM_ONE_BENCH_URL)
+        meta: dict[str, Any] | None = None
+        try:
+            raw_meta = _get_json(SYSTEM_ONE_BENCH_META_URL)
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
+        except Exception as exc:  # metadata must never kill the board
+            logger.info("model_selection system_one_bench meta unavailable: %s", exc)
+        records = _parse_system_one_bench_json(data, meta=meta)
+        dates = [str(r.raw.get("run_date") or "") for r in records.values() if r.raw.get("run_date")]
+        self.board_updated_at = max(dates) if dates else None
+        return records
+
+
+def _parse_mteb_backend_scores(
+    data: Any,
+    *,
+    prefer_private: bool = False,
+    default_version: str | None = None,
+    exclude_prefixes: tuple[str, ...] = (),
+) -> dict[str, SourceRecord]:
+    """Parse ``mteb-leaderboard-backend.hf.space/v1/benchmarks/<name>/scores`` JSON."""
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        return {}
+    rows = data["rows"]
+    if not any(isinstance(r, dict) and isinstance(r.get("model"), dict) for r in rows):
+        return {}
+    total_types = len(data.get("taskTypes") or [])
+    total_tasks = len(data.get("tasks") or [])
+
+    best: dict[str, tuple[float, SourceRecord]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model = row.get("model")
+        if not isinstance(model, dict):
+            continue
+        raw_name = str(model.get("name") or "").strip()
+        if not raw_name:
+            continue
+        base_name = _MTEB_VARIANT_SUFFIX.sub("", raw_name).strip()
+        if not base_name or any(base_name.lower().startswith(p) for p in exclude_prefixes):
+            continue
+        score = _float(row.get("meanPrivate")) if prefer_private else None
+        if score is None:
+            score = _float(row.get("meanTask"))
+        if score is None and not prefer_private:
+            score = _float(row.get("meanPrivate"))
+        if score is None:
+            for sub_key, total in (("scoresByTaskType", total_types), ("scoresByTask", total_tasks)):
+                sub = row.get(sub_key)
+                if isinstance(sub, dict):
+                    vals = [v for v in (_float(x) for x in sub.values()) if v is not None]
+                    min_needed = max(1, total // 2) if total > 0 else 1
+                    if len(vals) >= min_needed:
+                        score = sum(vals) / len(vals)
+                        break
+        if score is None:
+            continue
+        key = slugify(base_name)
+        if not key:
+            continue
+        rec = SourceRecord(
+            key=key,
+            name=base_name,
+            score=score,
+            board_version=default_version,
+            raw={"model_name": raw_name, "model_type": model.get("modelType")},
+        )
+        prev = best.get(key)
+        if prev is None or score > prev[0]:
+            best[key] = (score, rec)
+    return {k: rec for k, (_, rec) in best.items()}
 
 
 def _parse_rteb_holdout_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse RTEB Holdout retrieval/embedding benchmark JSON."""
+    """Parse RTEB(beta) retrieval/embedding leaderboard JSON from MTEB backend."""
+    parsed = _parse_mteb_backend_scores(data, prefer_private=True)
+    if parsed:
+        return parsed
     return _parse_json_board(
         data,
         score_keys=("rteb_holdout", "ndcg_at_10", "mean_score", "score", "overall"),
@@ -1711,7 +1923,7 @@ def _parse_rteb_holdout_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class RtebHoldoutSource(_BaseSource):
-    """RTEB Holdout embedding leaderboard."""
+    """RTEB(beta) embedding leaderboard via ``mteb-leaderboard-backend.hf.space``."""
 
     name = "rteb_holdout"
     ttl_seconds = WEEK
@@ -1721,7 +1933,10 @@ class RtebHoldoutSource(_BaseSource):
 
 
 def _parse_mteb_v2_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse MMTEB / MTEB v2 embedding leaderboard JSON."""
+    """Parse MTEB(Multilingual, v2) embedding leaderboard JSON from MTEB backend."""
+    parsed = _parse_mteb_backend_scores(data, default_version="v2")
+    if parsed:
+        return parsed
     return _parse_json_board(
         data,
         score_keys=("mteb_v2_mean", "mean_task", "mean", "score", "overall"),
@@ -1730,7 +1945,7 @@ def _parse_mteb_v2_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class MtebV2Source(_BaseSource):
-    """MTEB v2 (MMTEB) embedding leaderboard."""
+    """MTEB(Multilingual, v2) embedding leaderboard via ``mteb-leaderboard-backend.hf.space``."""
 
     name = "mteb_v2"
     ttl_seconds = WEEK
@@ -1740,7 +1955,10 @@ class MtebV2Source(_BaseSource):
 
 
 def _parse_vidore_v3_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse ViDoRe v3 visual document retrieval leaderboard JSON."""
+    """Parse ViDoRe(v3) visual document retrieval leaderboard JSON from MTEB backend."""
+    parsed = _parse_mteb_backend_scores(data, default_version="v3")
+    if parsed:
+        return parsed
     return _parse_json_board(
         data,
         score_keys=("vidore_v3", "ndcg_at_5", "ndcg_at_10", "mean", "score", "overall"),
@@ -1749,7 +1967,7 @@ def _parse_vidore_v3_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class ViDoReV3Source(_BaseSource):
-    """ViDoRe v3 visual document embedding leaderboard."""
+    """ViDoRe(v3) visual document embedding leaderboard via ``mteb-leaderboard-backend.hf.space``."""
 
     name = "vidore_v3"
     ttl_seconds = WEEK
@@ -1759,7 +1977,10 @@ class ViDoReV3Source(_BaseSource):
 
 
 def _parse_mteb_v2_crossencoder_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse MTEB v2 cross-encoder reranking leaderboard JSON."""
+    """Parse MTEB ViDoRe(v3.1, reranking) cross-encoder leaderboard JSON."""
+    parsed = _parse_mteb_backend_scores(data, default_version="v3.1", exclude_prefixes=("mteb/baseline-",))
+    if parsed:
+        return parsed
     return _parse_json_board(
         data,
         score_keys=("mteb_rerank", "map", "ndcg_at_10", "mean", "score", "overall"),
@@ -1768,7 +1989,7 @@ def _parse_mteb_v2_crossencoder_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class MtebV2CrossEncoderSource(_BaseSource):
-    """MTEB v2 Cross-Encoder reranking leaderboard."""
+    """MTEB Cross-Encoder reranking leaderboard (``ViDoRe(v3.1, reranking)``)."""
 
     name = "mteb_v2_crossencoder"
     ttl_seconds = WEEK
@@ -1777,118 +1998,312 @@ class MtebV2CrossEncoderSource(_BaseSource):
         return _parse_mteb_v2_crossencoder_json(_get_json(MTEB_V2_CROSSENCODER_URL))
 
 
-def _parse_air_bench_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse AIR-Bench reranking leaderboard JSON."""
-    return _parse_json_board(
-        data,
-        score_keys=("air_bench", "ndcg_at_10", "mrr_at_10", "mean", "score", "overall"),
-    )
-
-
-class AirBenchSource(_BaseSource):
-    """AIR-Bench reranking leaderboard."""
-
-    name = "air_bench"
-    ttl_seconds = WEEK
-
-    def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_air_bench_json(_get_json(AIR_BENCH_URL))
-
-
 def _parse_epoch_eci_csv(text: str) -> dict[str, SourceRecord]:
-    """Parse Epoch Capabilities Index (ECI) CSV leaderboard."""
-    return _parse_csv_records(
-        text,
-        name_cols=("model", "model_name", "name", "system"),
-        score_cols=("eci", "eci_score", "capability_index", "score"),
-        ci_cols=("eci_ci", "ci", "std", "se"),
-    )
+    """Parse Epoch Capabilities Index (ECI) CSV (``epoch.ai/data/eci_scores.csv``)."""
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return {}
+    fields = list(reader.fieldnames)
+    name_col = _first_col(fields, ("display name", "model", "model_name", "name", "system"))
+    score_col = _first_col(fields, ("eci", "eci_score", "capability_index", "score"))
+    lo_col = _first_col(fields, ("eci_ci_low",))
+    hi_col = _first_col(fields, ("eci_ci_high",))
+    ci_col = _first_col(fields, ("eci_ci", "ci", "std", "se"))
+    date_col = _first_col(fields, ("date",))
+    if not name_col or not score_col:
+        return {}
+    records: dict[str, SourceRecord] = {}
+    for row in reader:
+        name = (row.get(name_col) or "").strip()
+        score = _float(row.get(score_col))
+        if not name or score is None:
+            continue
+        lo = _float(row.get(lo_col)) if lo_col else None
+        hi = _float(row.get(hi_col)) if hi_col else None
+        ci = (
+            round((hi - lo) / 2, 4)
+            if lo is not None and hi is not None
+            else (_float(row.get(ci_col)) if ci_col else None)
+        )
+        date_val = (row.get(date_col) or "").strip()[:10] or None if date_col else None
+        key = slugify(name)
+        if not key:
+            continue
+        raw_row = dict(row)
+        if date_val:
+            raw_row["_model_date"] = date_val
+        records[key] = SourceRecord(
+            key=key,
+            name=name,
+            score=score,
+            score_ci=ci,
+            raw=raw_row,
+        )
+    return records
 
 
 class EpochECISource(_BaseSource):
-    """Epoch Capabilities Index (ECI) general LLM leaderboard."""
+    """Epoch Capabilities Index (ECI) general LLM leaderboard (``epoch.ai/data/eci_scores.csv``)."""
 
     name = "epoch_eci"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
         text = _get_bytes(EPOCH_ECI_CSV_URL).decode("utf-8", errors="replace")
-        return _parse_epoch_eci_csv(text)
+        records = _parse_epoch_eci_csv(text)
+        dates = [str(r.raw.get("_model_date") or "") for r in records.values() if r.raw.get("_model_date")]
+        self.board_updated_at = max(dates) if dates else None
+        return records
 
 
-def _parse_livebench_v2_json(data: Any, *, agentic: bool = False) -> dict[str, SourceRecord]:
-    """Parse LiveBench v2 general or agentic leaderboard JSON."""
-    score_keys = (
-        ("agentic_average", "agentic", "coding_and_agentic", "score", "global_average")
-        if agentic
-        else ("global_average", "overall", "average", "score")
-    )
-    return _parse_json_board(
-        data,
-        score_keys=score_keys,
-        version_keys=("release_date", "version", "board_version", "updated_at"),
-        default_version="v2",
-    )
+def _discover_livebench_v2_release() -> str:
+    """Resolve the newest LiveBench 2.0 release slug (``YYYYMMDD``) from ``livebench.ai``."""
+    try:
+        html = _get_bytes(LIVEBENCH_V2_HOME_URL).decode("utf-8", errors="replace")
+        js_m = _LIVEBENCH_JS_RE.search(html)
+        if not js_m:
+            return LIVEBENCH_V2_DEFAULT_RELEASE
+        js_path = js_m.group(1)
+        js_url = js_path if js_path.startswith("http") else LIVEBENCH_V2_HOME_URL + js_path.lstrip("./")
+        js = _get_bytes(js_url).decode("utf-8", errors="replace")
+        list_m = _LIVEBENCH_RELEASE_LIST_RE.search(js)
+        if not list_m:
+            return LIVEBENCH_V2_DEFAULT_RELEASE
+        releases = _LIVEBENCH_RELEASE_ITEM_RE.findall(list_m.group(0))
+        return max(releases) if releases else LIVEBENCH_V2_DEFAULT_RELEASE
+    except Exception as exc:
+        logger.info("model_selection livebench_v2 release discovery fell back to default: %s", exc)
+        return LIVEBENCH_V2_DEFAULT_RELEASE
+
+
+def _parse_livebench_v2_csv(
+    csv_text: str,
+    categories: dict[str, Any] | None = None,
+    *,
+    agentic: bool = False,
+    release: str | None = None,
+) -> dict[str, SourceRecord]:
+    """Parse LiveBench 2.0 ``table.csv`` (and optional ``categories.json`` weights)."""
+    reader = csv.DictReader(io.StringIO(csv_text))
+    if not reader.fieldnames:
+        return {}
+    fields = list(reader.fieldnames)
+    model_col = _first_col(fields, ("model", "model_name", "name"))
+    if not model_col:
+        return {}
+    version = f"{release[:4]}-{release[4:6]}-{release[6:8]}" if release and len(release) == 8 else "v2"
+
+    col_weights: dict[str, float] = {}
+    if isinstance(categories, dict):
+        raw_overall_w = categories.get("_overall_weights")
+        overall_w: dict[str, Any] = raw_overall_w if isinstance(raw_overall_w, dict) else {}
+        for cat_name, cols in categories.items():
+            if cat_name.startswith("_") or not isinstance(cols, list):
+                continue
+            w = _float(overall_w.get(cat_name)) or 1.0
+            for col in cols:
+                col_weights[str(col)] = w
+
+    score_cols = [c for c in fields if c != model_col]
+    agentic_col = _first_col(score_cols, ("long_agentic", "agentic_average", "agentic"))
+
+    records: dict[str, SourceRecord] = {}
+    for row in reader:
+        name = (row.get(model_col) or "").strip()
+        key = slugify(name)
+        if not key:
+            continue
+        if agentic:
+            score = _float(row.get(agentic_col)) if agentic_col else None
+        else:
+            weighted_sum = 0.0
+            weight_total = 0.0
+            for col in score_cols:
+                val = _float(row.get(col))
+                if val is None:
+                    continue
+                w = col_weights.get(col, 1.0)
+                weighted_sum += val * w
+                weight_total += w
+            score = round(weighted_sum / weight_total, 4) if weight_total > 0 else None
+        if score is None:
+            continue
+        records[key] = SourceRecord(
+            key=key,
+            name=name,
+            score=score,
+            board_version=version,
+            raw=dict(row),
+        )
+    return records
+
+
+def _fetch_livebench_v2(*, agentic: bool) -> tuple[dict[str, SourceRecord], str | None]:
+    release = _discover_livebench_v2_release()
+    csv_text = _get_bytes(LIVEBENCH_V2_TABLE_URL.format(release=release)).decode("utf-8", errors="replace")
+    categories: dict[str, Any] | None = None
+    if not agentic:
+        try:
+            raw_cat = _get_json(LIVEBENCH_V2_CATEGORIES_URL.format(release=release))
+            if isinstance(raw_cat, dict):
+                categories = raw_cat
+        except Exception as exc:
+            logger.info("model_selection livebench_v2 categories unavailable: %s", exc)
+    records = _parse_livebench_v2_csv(csv_text, categories=categories, agentic=agentic, release=release)
+    updated = f"{release[:4]}-{release[4:6]}-{release[6:8]}" if len(release) == 8 else None
+    return records, updated
 
 
 class LiveBenchV2Source(_BaseSource):
-    """LiveBench v2 contamination-free general LLM leaderboard."""
+    """LiveBench 2.0 contamination-free general LLM leaderboard (``livebench.ai``)."""
 
     name = "livebench_v2"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_livebench_v2_json(_get_json(LIVEBENCH_V2_URL), agentic=False)
+        records, updated = _fetch_livebench_v2(agentic=False)
+        self.board_updated_at = updated
+        return records
 
 
 class LiveBenchV2AgenticSource(_BaseSource):
-    """LiveBench v2 agentic slice leaderboard."""
+    """LiveBench 2.0 Long-Agentic slice leaderboard (``livebench.ai``)."""
 
     name = "livebench_v2_agentic"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_livebench_v2_json(_get_json(LIVEBENCH_V2_URL), agentic=True)
+        records, updated = _fetch_livebench_v2(agentic=True)
+        self.board_updated_at = updated
+        return records
 
 
-def _parse_scale_seal_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse Scale SEAL general LLM leaderboard JSON."""
-    return _parse_json_board(
-        data,
-        score_keys=("score", "elo", "rating", "overall"),
-    )
+def _parse_scale_html(html: str) -> dict[str, SourceRecord]:
+    """Parse one Scale SEAL server-rendered leaderboard HTML page."""
+    best: dict[str, tuple[float, SourceRecord]] = {}
+    matches = list(_SCALE_MODEL_RE.finditer(html))
+    for i, m in enumerate(matches):
+        raw_name = _strip_tags(m.group(1)).strip()
+        next_start = matches[i + 1].start() if i + 1 < len(matches) else len(html)
+        chunk = html[m.end() : min(next_start, m.end() + 600)]
+        sm = _SCALE_SCORE_RE.search(chunk)
+        if not sm:
+            continue
+        score = _float(sm.group(1))
+        ci = _float(sm.group(2)) if sm.group(2) else None
+        if not raw_name or score is None:
+            continue
+        cleaned = _SCALE_EFFORT_RE.sub("", _SCALE_HARNESS_RE.sub("", raw_name)).strip()
+        key = slugify(cleaned)
+        if not key:
+            continue
+        rec = SourceRecord(
+            key=key,
+            name=cleaned,
+            score=score,
+            score_ci=ci,
+            raw={"raw_name": raw_name},
+        )
+        prev = best.get(key)
+        if prev is None or score > prev[0]:
+            best[key] = (score, rec)
+    return {k: rec for k, (_, rec) in best.items()}
 
 
-class ScaleSealSource(_BaseSource):
-    """Scale SEAL general LLM leaderboard."""
+class _ScaleMultiBoardSource(_BaseSource):
+    """Base fetcher for Scale SEAL SSR leaderboards across multiple sub-boards."""
+
+    ttl_seconds = WEEK
+    boards: tuple[str, ...] = ()
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        per_model: dict[str, dict[str, float]] = {}
+        per_model_ci: dict[str, dict[str, float]] = {}
+        names: dict[str, str] = {}
+        for board in self.boards:
+            try:
+                html = _get_bytes(SCALE_LEADERBOARD_URL.format(board=board)).decode("utf-8", errors="replace")
+            except Exception as exc:
+                logger.info("model_selection scale board unavailable: board=%s error=%s", board, exc)
+                continue
+            for key, rec in _parse_scale_html(html).items():
+                if rec.score is None:
+                    continue
+                per_model.setdefault(key, {})[board] = rec.score
+                names.setdefault(key, rec.name)
+                if rec.score_ci is not None:
+                    per_model_ci.setdefault(key, {})[board] = rec.score_ci
+        records: dict[str, SourceRecord] = {}
+        for key, bscores in per_model.items():
+            vals = list(bscores.values())
+            cis = list(per_model_ci.get(key, {}).values())
+            records[key] = SourceRecord(
+                key=key,
+                name=names[key],
+                score=round(sum(vals) / len(vals), 4),
+                score_ci=max(cis) if cis else None,
+                raw={"boards": bscores},
+            )
+        return records
+
+
+class ScaleSealSource(_ScaleMultiBoardSource):
+    """Scale SEAL general LLM leaderboard (``scale.com/leaderboard`` SSR boards)."""
 
     name = "scale_seal"
-    ttl_seconds = WEEK
-
-    def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_scale_seal_json(_get_json(SCALE_SEAL_URL))
+    boards = SCALE_SEAL_BOARDS
 
 
-def _parse_scale_agentic_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse Scale SEAL Agentic / tool-use leaderboard JSON."""
-    return _parse_json_board(
-        data,
-        score_keys=("agentic_score", "pass_rate", "elo", "score", "overall"),
-    )
-
-
-class ScaleAgenticSource(_BaseSource):
-    """Scale SEAL Agentic leaderboard."""
+class ScaleAgenticSource(_ScaleMultiBoardSource):
+    """Scale SEAL Agentic leaderboard (``scale.com/leaderboard`` agentic SSR boards)."""
 
     name = "scale_agentic"
-    ttl_seconds = WEEK
+    boards = SCALE_AGENTIC_BOARDS
 
-    def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_scale_agentic_json(_get_json(SCALE_AGENTIC_URL))
+
+def _parse_vectara_markdown(md: str) -> dict[str, SourceRecord]:
+    """Parse Vectara HHEM GitHub README pipe table into factual-consistency scores (0-100)."""
+    records: dict[str, SourceRecord] = {}
+    header: list[str] | None = None
+    model_col = cons_col = hall_col = None
+    for raw_line in md.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|"):
+            if header is not None and records:
+                break
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2 or all(set(c) <= set("- :") for c in cells):
+            continue
+        if header is None:
+            low = [c.lower() for c in cells]
+            m_idx = next((i for i, c in enumerate(low) if "model" in c), None)
+            c_idx = next((i for i, c in enumerate(low) if "factual consistency" in c or "consistency" in c), None)
+            h_idx = next((i for i, c in enumerate(low) if "hallucination" in c), None)
+            if m_idx is not None and (c_idx is not None or h_idx is not None):
+                header = cells
+                model_col, cons_col, hall_col = m_idx, c_idx, h_idx
+            continue
+        if model_col is None or len(cells) <= model_col:
+            continue
+        name = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cells[model_col]).strip()
+        key = slugify(name)
+        if not key:
+            continue
+        score = _parse_pct(cells[cons_col]) if cons_col is not None and len(cells) > cons_col else None
+        if score is None and hall_col is not None and len(cells) > hall_col:
+            hall = _parse_pct(cells[hall_col])
+            if hall is not None:
+                rate = hall * 100.0 if 0.0 <= hall <= 1.0 else hall
+                score = round(max(0.0, 100.0 - rate), 4)
+        if score is None:
+            continue
+        records[key] = SourceRecord(key=key, name=name, score=score, raw={"cells": cells})
+    return records
 
 
 def _parse_vectara_hhem(text: str) -> dict[str, SourceRecord]:
-    """Parse Vectara HHEM leaderboard CSV or JSON into factual-consistency scores (0-100)."""
+    """Parse Vectara HHEM leaderboard Markdown table, CSV, or JSON into factual-consistency scores (0-100)."""
     stripped = text.strip()
     if stripped.startswith(("{", "[")):
         try:
@@ -1901,13 +2316,16 @@ def _parse_vectara_hhem(text: str) -> dict[str, SourceRecord]:
         )
         if records:
             return records
-        # Fallback if JSON carries hallucination_rate rather than consistency rate.
         hall = _parse_json_board(data, score_keys=("hallucination_rate",))
         for rec in hall.values():
             if rec.score is not None:
                 rate = rec.score * 100.0 if 0.0 <= rec.score <= 1.0 else rec.score
                 rec.score = round(max(0.0, 100.0 - rate), 4)
         return hall
+
+    md_records = _parse_vectara_markdown(text)
+    if md_records:
+        return md_records
 
     consistency = _parse_csv_records(
         text,
@@ -1936,11 +2354,59 @@ class VectaraHHEMSource(_BaseSource):
 
     def _fetch(self) -> dict[str, SourceRecord]:
         text = _get_bytes(VECTARA_HHEM_CSV_URL).decode("utf-8", errors="replace")
-        return _parse_vectara_hhem(text)
+        try:
+            self.board_updated_at = _github_commit_date(VECTARA_HHEM_COMMIT_URL)
+        except Exception as exc:
+            logger.info("model_selection vectara_hhem commit date unavailable: %s", exc)
+            self.board_updated_at = None
+        records = _parse_vectara_hhem(text)
+        for rec in records.values():
+            rec.board_version = self.board_updated_at
+        return records
 
 
 def _parse_openvlm_json(data: Any) -> dict[str, SourceRecord]:
-    """Parse OpenCompass OpenVLM multimodal leaderboard JSON."""
+    """Parse OpenCompass ``OpenVLM.json`` (``{time, results: {model: {bench: ...}}}``)."""
+    if isinstance(data, dict) and isinstance(data.get("results"), dict):
+        ts = str(data.get("time") or "")
+        version = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}" if len(ts) >= 8 and ts[:8].isdigit() else None
+        records: dict[str, SourceRecord] = {}
+        for model_name, item in data["results"].items():
+            if not isinstance(item, dict):
+                continue
+            vals: list[float] = []
+            for bench in _OPENVLM_DEFAULT_BENCH:
+                if bench == "MMBench_V11":
+                    en = item.get("MMBench_TEST_EN_V11")
+                    cn = item.get("MMBench_TEST_CN_V11")
+                    en_v = _float(en.get("Overall")) if isinstance(en, dict) else None
+                    cn_v = _float(cn.get("Overall")) if isinstance(cn, dict) else None
+                    if en_v is not None and cn_v is not None:
+                        vals.append((en_v + cn_v) / 2.0)
+                elif bench == "OCRBench":
+                    ocr = item.get("OCRBench")
+                    ocr_v = _float(ocr.get("Final Score")) if isinstance(ocr, dict) else None
+                    if ocr_v is not None:
+                        vals.append(ocr_v / 10.0 if ocr_v > 100.0 else ocr_v)
+                else:
+                    sub = item.get(bench)
+                    v = _float(sub.get("Overall")) if isinstance(sub, dict) else None
+                    if v is not None:
+                        vals.append(v)
+            if not vals:
+                continue
+            key = slugify(str(model_name))
+            if not key:
+                continue
+            records[key] = SourceRecord(
+                key=key,
+                name=str(model_name),
+                score=round(sum(vals) / len(vals), 4),
+                board_version=version,
+                raw={"n_benchmarks": len(vals)},
+            )
+        return records
+
     return _parse_json_board(
         data,
         score_keys=("average", "overall", "openvlm_score", "score"),
@@ -1948,13 +2414,16 @@ def _parse_openvlm_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class OpenVLMSource(_BaseSource):
-    """OpenCompass OpenVLM multimodal leaderboard."""
+    """OpenCompass OpenVLM multimodal leaderboard (``opencompass.openxlab.space/assets/OpenVLM.json``)."""
 
     name = "openvlm"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_openvlm_json(_get_json(OPENVLM_URL))
+        data = _get_json(OPENVLM_URL)
+        ts = str(data.get("time") or "") if isinstance(data, dict) else ""
+        self.board_updated_at = f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}" if len(ts) >= 8 and ts[:8].isdigit() else None
+        return _parse_openvlm_json(data)
 
 
 def _parse_bfcl_csv(text: str) -> dict[str, SourceRecord]:
@@ -2439,7 +2908,12 @@ SOURCE_REGISTRY: dict[str, Source] = {
     "mteb_v2": MtebV2Source(),
     "vidore_v3": ViDoReV3Source(),
     "mteb_v2_crossencoder": MtebV2CrossEncoderSource(),
-    "air_bench": AirBenchSource(),
+    "air_bench": UnimplementedSource(
+        "air_bench",
+        "AIR-Bench/leaderboard Space exposes no public aggregated JSON/CSV endpoint (/gradio_api/info 404); "
+        "its backing HF dataset AIR-Bench/eval_results stores 442 nested per-submission JSONs frozen at "
+        "AIR-Bench_24.05 with only 2024 open checkpoints and zero OpenRouter rerank routes (probed 2026-12-01)",
+    ),
     "epoch_eci": EpochECISource(),
     "livebench_v2": LiveBenchV2Source(),
     "scale_seal": ScaleSealSource(),

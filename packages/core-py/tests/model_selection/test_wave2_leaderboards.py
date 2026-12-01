@@ -11,7 +11,6 @@ from hull_core.model_selection import candidates
 from hull_core.model_selection.sources import (
     SOURCE_REGISTRY,
     AaDecisionIndexV21Source,
-    AirBenchSource,
     ArenaSource,
     ArtificialAnalysisSource,
     EpochECISource,
@@ -28,19 +27,19 @@ from hull_core.model_selection.sources import (
     Source,
     SourceRecord,
     SystemOneBenchSource,
+    UnimplementedSource,
     VectaraHHEMSource,
     ViDoReV3Source,
+    _discover_livebench_v2_release,
     _parse_aa_decision_index_v2_1,
-    _parse_air_bench_json,
     _parse_epoch_eci_csv,
-    _parse_livebench_v2_json,
+    _parse_livebench_v2_csv,
     _parse_mteb_v2_crossencoder_json,
     _parse_mteb_v2_json,
     _parse_openvlm_json,
     _parse_rteb_holdout_json,
     _parse_s1mb_json,
-    _parse_scale_agentic_json,
-    _parse_scale_seal_json,
+    _parse_scale_html,
     _parse_system_one_bench_json,
     _parse_vectara_hhem,
     _parse_vidore_v3_json,
@@ -100,56 +99,260 @@ def test_parse_decision_boards_11_2026():
     assert aa_recs["typesafe-jev-1-13"].score == pytest.approx(81.4)
     assert aa_recs["typesafe-jev-1-13"].board_version == "v2.1"
 
-    s1mb = _parse_s1mb_json({"models": [{"model": "cloudflare/clef", "s1mb_score": 77.2}]})
-    assert s1mb["cloudflare-clef"].score == pytest.approx(77.2)
+    # Real S1MB /api/display schema
+    s1mb_display = {
+        "version": 1,
+        "generatedAt": "2026-11-24T01:35:15.330Z",
+        "payload": {
+            "categories": [{"id": "english-v1", "benchmarks": ["b1", "b2"]}],
+            "benchmarks": [{"id": "b1"}, {"id": "b2"}, {"id": "ja-only"}],
+            "models": [
+                {"run_id": "r0", "model": {"id": "perplexity/pplx-decider-v1.2"}},
+                {"run_id": "r1", "model": {"id": "perplexity/pplx-decider-v1.2"}},
+                {"run_id": "r2", "model": {"id": "cloudflare/clef"}},
+            ],
+            "results": [
+                {
+                    "status": "complete",
+                    "scoring": {"eligible": True},
+                    "model": 0,
+                    "benchmark": 0,
+                    "metrics": {"baseline_adjusted_score": 0.72},
+                },
+                {
+                    "status": "complete",
+                    "scoring": {"eligible": True},
+                    "model": 0,
+                    "benchmark": 1,
+                    "metrics": {"balanced_accuracy": 0.78},
+                },
+                # Higher duplicate run wins for same model slug
+                {
+                    "status": "complete",
+                    "scoring": {"eligible": True},
+                    "model": 1,
+                    "benchmark": 0,
+                    "metrics": {"accuracy": 0.80},
+                },
+                # Ineligible / incomplete / out-of-category ignored
+                {
+                    "status": "incomplete",
+                    "scoring": {"eligible": True},
+                    "model": 2,
+                    "benchmark": 0,
+                    "metrics": {"accuracy": 0.99},
+                },
+                {
+                    "status": "complete",
+                    "scoring": {"eligible": False},
+                    "model": 2,
+                    "benchmark": 0,
+                    "metrics": {"accuracy": 0.99},
+                },
+                {
+                    "status": "complete",
+                    "scoring": {"eligible": True},
+                    "model": 2,
+                    "benchmark": 2,
+                    "metrics": {"accuracy": 0.99},
+                },
+            ],
+        },
+    }
+    s1mb = _parse_s1mb_json(s1mb_display)
+    assert s1mb["perplexity-pplx-decider-v1-2"].score == pytest.approx(80.0)
+    assert s1mb["perplexity-pplx-decider-v1-2"].board_version == "2026-11-24"
+    assert "cloudflare-clef" not in s1mb
 
-    s1b = _parse_system_one_bench_json([{"name": "inception/mercury-decide", "system_one_score": 79.5}])
-    assert s1b["inception-mercury-decide"].score == pytest.approx(79.5)
+    # Flat fallback still works
+    s1mb_flat = _parse_s1mb_json({"models": [{"model": "cloudflare/clef", "s1mb_score": 77.2}]})
+    assert s1mb_flat["cloudflare-clef"].score == pytest.approx(77.2)
+
+    # Real systemonebench.dev results.json + meta.json schema
+    s1b_results = {
+        "or_jev": {"all": {"acc": 0.7701, "n": 4850}},
+        "or_jev_dup": {"all": {"acc": 0.7900, "n": 4850}},
+        "bad_row": {"all": {"acc": None}},
+    }
+    s1b_meta = {
+        "models": {
+            "or_jev": {"label": "Jev 1.13", "slug": "typesafe/jev-1.13:free", "run": "2026-10-07"},
+            "or_jev_dup": {"label": "Jev 1.13", "slug": "typesafe/jev-1.13", "run": "2026-10-15"},
+        }
+    }
+    s1b = _parse_system_one_bench_json(s1b_results, meta=s1b_meta)
+    assert s1b["typesafe-jev-1-13"].score == pytest.approx(79.0)
+    assert s1b["typesafe-jev-1-13"].board_version is None
+    assert s1b["typesafe-jev-1-13"].raw["run_date"] == "2026-10-15"
+
+    s1b_flat = _parse_system_one_bench_json([{"name": "inception/mercury-decide", "system_one_score": 79.5}])
+    assert s1b_flat["inception-mercury-decide"].score == pytest.approx(79.5)
 
 
 def test_parse_embed_and_rerank_boards_11_2026():
-    rteb = _parse_rteb_holdout_json({"results": [{"model_name": "qwen/qwen3-embedding-8b", "ndcg_at_10": 68.4}]})
-    assert rteb["qwen-qwen3-embedding-8b"].score == pytest.approx(68.4)
+    # Real mteb-leaderboard-backend.hf.space/v1/benchmarks/<name>/scores schema
+    rteb_payload = {
+        "benchmarkName": "RTEB(beta)",
+        "tasks": ["t1", "t2"],
+        "rows": [
+            {
+                "model": {
+                    "name": "mongodb/voyage-4-large (embed_dim=2048, evolved_prompts=True)",
+                    "modelType": "dense",
+                },
+                "meanTask": 0.746,
+                "meanPrivate": None,
+            },
+            {
+                "model": {"name": "mongodb/voyage-4-large", "modelType": "dense"},
+                "meanTask": 0.725,
+                "meanPrivate": None,
+            },
+            {
+                "model": {"name": "qwen/qwen3-embedding-8b", "modelType": "dense"},
+                "meanTask": None,
+                "meanPrivate": None,
+                "scoresByTask": {"t1": 0.68, "t2": 0.70},
+            },
+        ],
+    }
+    rteb = _parse_rteb_holdout_json(rteb_payload)
+    assert rteb["mongodb-voyage-4-large"].score == pytest.approx(0.746)
+    assert rteb["qwen-qwen3-embedding-8b"].score == pytest.approx(0.69)
 
-    mteb2 = _parse_mteb_v2_json({"data": [{"model": "google/gemini-embedding-2", "mteb_v2_mean": 71.9}]})
-    assert mteb2["google-gemini-embedding-2"].score == pytest.approx(71.9)
-    assert mteb2["google-gemini-embedding-2"].board_version == "v2"
+    mteb2_payload = {
+        "benchmarkName": "MTEB(Multilingual, v2)",
+        "taskTypes": ["Retrieval", "STS"],
+        "rows": [
+            {
+                "model": {"name": "google/gemini-embedding-001", "modelType": "dense"},
+                "meanTask": 0.684,
+            },
+            {
+                "model": {"name": "openai/text-embedding-3-large", "modelType": "dense"},
+                "meanTask": None,
+                "scoresByTaskType": {"Retrieval": 0.60, "STS": 0.70},
+            },
+        ],
+    }
+    mteb2 = _parse_mteb_v2_json(mteb2_payload)
+    assert mteb2["google-gemini-embedding-001"].score == pytest.approx(0.684)
+    assert mteb2["google-gemini-embedding-001"].board_version == "v2"
+    assert mteb2["openai-text-embedding-3-large"].score == pytest.approx(0.65)
 
-    vidore = _parse_vidore_v3_json({"models": [{"model": "voyageai/voyage-4", "ndcg_at_5": 84.1}]})
-    assert vidore["voyageai-voyage-4"].score == pytest.approx(84.1)
-    assert vidore["voyageai-voyage-4"].board_version == "v3"
+    vidore_payload = {
+        "benchmarkName": "ViDoRe(v3)",
+        "rows": [
+            {"model": {"name": "nvidia/Nemotron-3.5-Embed-8B-BF16"}, "meanTask": 0.602, "meanPrivate": 0.596},
+            {"model": {"name": "partial/priv-only"}, "meanTask": None, "meanPrivate": 0.55},
+        ],
+    }
+    vidore = _parse_vidore_v3_json(vidore_payload)
+    assert vidore["nvidia-nemotron-3-5-embed-8b-bf16"].score == pytest.approx(0.602)
+    assert vidore["nvidia-nemotron-3-5-embed-8b-bf16"].board_version == "v3"
+    assert vidore["partial-priv-only"].score == pytest.approx(0.55)
 
-    ce = _parse_mteb_v2_crossencoder_json({"data": [{"model": "cohere/rerank-4-pro", "map": 66.3}]})
-    assert ce["cohere-rerank-4-pro"].score == pytest.approx(66.3)
+    ce_payload = {
+        "benchmarkName": "ViDoRe(v3.1, reranking)",
+        "rows": [
+            {"model": {"name": "nvidia/Nemotron-3.5-Rerank-8B-BF16", "modelType": "cross-encoder"}, "meanTask": 0.605},
+            {"model": {"name": "mteb/baseline-bm25s", "modelType": "sparse"}, "meanTask": 0.333},
+        ],
+    }
+    ce = _parse_mteb_v2_crossencoder_json(ce_payload)
+    assert ce["nvidia-nemotron-3-5-rerank-8b-bf16"].score == pytest.approx(0.605)
+    assert "mteb-baseline-bm25s" not in ce
 
-    air = _parse_air_bench_json({"data": [{"model": "cohere/rerank-4-fast", "air_bench": 64.0}]})
-    assert air["cohere-rerank-4-fast"].score == pytest.approx(64.0)
+    # Flat fallback paths
+    assert _parse_rteb_holdout_json({"results": [{"model_name": "m/a", "ndcg_at_10": 68.4}]})[
+        "m-a"
+    ].score == pytest.approx(68.4)
+    assert _parse_mteb_v2_json({"data": [{"model": "m/a", "mteb_v2_mean": 71.9}]})["m-a"].score == pytest.approx(71.9)
+    assert _parse_vidore_v3_json({"models": [{"model": "m/a", "ndcg_at_5": 84.1}]})["m-a"].score == pytest.approx(84.1)
+    assert _parse_mteb_v2_crossencoder_json({"data": [{"model": "m/a", "map": 66.3}]})["m-a"].score == pytest.approx(
+        66.3
+    )
+
+    # AIR-Bench is honestly registered as UnimplementedSource (no public aggregated endpoint)
+    assert isinstance(SOURCE_REGISTRY["air_bench"], UnimplementedSource)
 
 
 def test_parse_lm_general_and_specialized_11_2026():
-    eci = _parse_epoch_eci_csv("model,eci,ci\nz-ai/glm-5,142.5,1.8\nanthropic/claude-opus-4.6,149.0,1.2\n")
-    assert eci["z-ai-glm-5"].score == pytest.approx(142.5)
-    assert eci["z-ai-glm-5"].score_ci == pytest.approx(1.8)
+    # Real epoch.ai/data/eci_scores.csv schema
+    eci_csv = (
+        "Model,Display name,eci,eci_ci_low,eci_ci_high,date,Organization\n"
+        "Claude Fable 5.2,Claude Fable 5.2,173.16,169.73,176.88,2026-11-09,Anthropic\n"
+        "Gemini 4 Neon,Gemini 4 Neon,171.79,168.42,175.65,2026-11-18,Google DeepMind\n"
+    )
+    eci = _parse_epoch_eci_csv(eci_csv)
+    assert eci["claude-fable-5-2"].score == pytest.approx(173.16)
+    assert eci["claude-fable-5-2"].score_ci == pytest.approx((176.88 - 169.73) / 2, rel=1e-3)
+    assert eci["claude-fable-5-2"].board_version is None  # never per-model release date
+    assert eci["claude-fable-5-2"].raw["_model_date"] == "2026-11-09"
+    assert _parse_epoch_eci_csv("") == {}
 
-    lb_payload = {
-        "release_date": "2026-11-15",
-        "data": [{"model": "z-ai/glm-5", "global_average": 74.2, "agentic_average": 79.1}],
+    # Real LiveBench 2.0 table.csv + categories.json schema
+    lb_csv = "model,long_agentic,reasoning,coding,design\nclaude-fable-5.2,80.0,90.0,80.0,90.0\n"
+    lb_cats = {
+        "Long Agentic": ["long_agentic"],
+        "Reasoning": ["reasoning"],
+        "Coding": ["coding"],
+        "Design": ["design"],
+        "_overall_weights": {"Long Agentic": 2.0, "Coding": 1.5, "Design": 1.5},
     }
-    lb = _parse_livebench_v2_json(lb_payload, agentic=False)
-    lb_ag = _parse_livebench_v2_json(lb_payload, agentic=True)
-    assert lb["z-ai-glm-5"].score == pytest.approx(74.2)
-    assert lb_ag["z-ai-glm-5"].score == pytest.approx(79.1)
+    lb = _parse_livebench_v2_csv(lb_csv, categories=lb_cats, agentic=False, release="20261106")
+    lb_ag = _parse_livebench_v2_csv(lb_csv, categories=lb_cats, agentic=True, release="20261106")
+    # Weighted mean: (80*2 + 90*1 + 80*1.5 + 90*1.5) / (2 + 1 + 1.5 + 1.5) = 505 / 6 = 84.1667
+    assert lb["claude-fable-5-2"].score == pytest.approx(505.0 / 6.0, rel=1e-4)
+    assert lb["claude-fable-5-2"].board_version == "2026-11-06"
+    assert lb_ag["claude-fable-5-2"].score == pytest.approx(80.0)
+    assert _parse_livebench_v2_csv("") == {}
 
-    seal = _parse_scale_seal_json({"leaderboard": [{"model": "openai/gpt-5.4", "elo": 1310.0}]})
-    assert seal["openai-gpt-5-4"].score == pytest.approx(1310.0)
+    # Real Scale SEAL SSR HTML schema (strips harness & effort tier, keeps best score)
+    scale_html = (
+        '<p data-model-name="true">Claude Fable 5.2 (Claude Code) max</p>'
+        '<span class="text-ink">80.55</span><span class="text-neutral-600">±<!-- -->2.80</span>'
+        '<p data-model-name="true">Claude Fable 5.2 (mini-swe-agent) high</p>'
+        '<span class="text-ink">75.10</span><span class="text-neutral-600">±<!-- -->3.00</span>'
+        '<p data-model-name="true">Gemini 4 Neon xhigh</p>'
+        '<span class="text-ink">75.86</span><span class="text-neutral-600">±<!-- -->3.40</span>'
+    )
+    scale = _parse_scale_html(scale_html)
+    assert scale["claude-fable-5-2"].score == pytest.approx(80.55)
+    assert scale["claude-fable-5-2"].score_ci == pytest.approx(2.80)
+    assert scale["gemini-4-neon"].score == pytest.approx(75.86)
 
-    seal_ag = _parse_scale_agentic_json({"entries": [{"model": "anthropic/claude-sonnet-4.6", "pass_rate": 63.5}]})
-    assert seal_ag["anthropic-claude-sonnet-4-6"].score == pytest.approx(63.5)
+    # Real OpenCompass OpenVLM.json schema (8 DEFAULT_BENCH incl. MMBench_V11 & OCRBench/10)
+    openvlm_live = {
+        "time": "20250917132916",
+        "results": {
+            "GPT-4o": {
+                "MMBench_TEST_EN_V11": {"Overall": 83.0},
+                "MMBench_TEST_CN_V11": {"Overall": 81.0},  # avg 82.0
+                "MMStar": {"Overall": 64.0},
+                "OCRBench": {"Final Score": 800},  # /10 = 80.0
+                "AI2D": {"Overall": 84.0},
+            }
+        },
+    }
+    vlm_live = _parse_openvlm_json(openvlm_live)
+    assert vlm_live["gpt-4o"].score == pytest.approx((82.0 + 64.0 + 80.0 + 84.0) / 4.0)
+    assert vlm_live["gpt-4o"].board_version == "2025-09-17"
+    vlm_flat = _parse_openvlm_json({"openai/gpt-5.4": {"average": 78.9}, "google/gemini-3.5-pro": 77.1})
+    assert vlm_flat["openai-gpt-5-4"].score == pytest.approx(78.9)
+    assert vlm_flat["google-gemini-3-5-pro"].score == pytest.approx(77.1)
 
-    vlm = _parse_openvlm_json({"openai/gpt-5.4": {"average": 78.9}, "google/gemini-3.5-pro": 77.1})
-    assert vlm["openai-gpt-5-4"].score == pytest.approx(78.9)
-    assert vlm["google-gemini-3-5-pro"].score == pytest.approx(77.1)
-
+    # Real Vectara HHEM README.md markdown pipe table + CSV + JSON fallbacks
+    hhem_md = (
+        "# Hallucination Leaderboard\n\n"
+        "|Model|Hallucination Rate|Factual Consistency Rate|Answer Rate|\n"
+        "|----|----:|----:|----:|\n"
+        "|openai/gpt-5.4-nano-2026-03-17|3.1 %|96.9 %|100.0 %|\n"
+        "|google/gemini-2.5-flash-lite|3.3 %||99.5 %|\n"
+    )
+    hhem_from_md = _parse_vectara_hhem(hhem_md)
+    assert hhem_from_md["openai-gpt-5-4-nano-2026-03-17"].score == pytest.approx(96.9)
+    assert hhem_from_md["google-gemini-2-5-flash-lite"].score == pytest.approx(96.7)
     hhem_csv = _parse_vectara_hhem("model,hallucination_rate\nz-ai/glm-5,0.032\n")
     assert hhem_csv["z-ai-glm-5"].score == pytest.approx(96.8)
     hhem_json = _parse_vectara_hhem(json.dumps([{"model": "openai/gpt-5.4", "factual_consistency": 97.5}]))
@@ -170,29 +373,233 @@ def test_source_fetchers_11_2026_wire_endpoints(monkeypatch):
         recs = AaDecisionIndexV21Source(api_key="aa-test").fetch()
         assert recs["m-a"].score == pytest.approx(80.0)
 
-    with patch("hull_core.model_selection.sources._get_bytes", return_value=b"model,eci\nm/a,140\n"):
-        assert EpochECISource().fetch()["m-a"].score == pytest.approx(140.0)
-    with patch("hull_core.model_selection.sources._get_bytes", return_value=b"model,factual_consistency\nm/a,95\n"):
-        assert VectaraHHEMSource().fetch()["m-a"].score == pytest.approx(95.0)
+    with patch("hull_core.model_selection.sources._get_bytes", return_value=b"Model,eci,date\nm/a,140,2026-11-20\n"):
+        eci_src = EpochECISource()
+        assert eci_src.fetch()["m-a"].score == pytest.approx(140.0)
+        assert eci_src.board_updated_at == "2026-11-20"
+
+    with (
+        patch(
+            "hull_core.model_selection.sources._get_bytes",
+            return_value=b"|Model|Factual Consistency Rate|\n|---|---:|\n|m/a|95.0 %|\n",
+        ),
+        patch("hull_core.model_selection.sources._github_commit_date", return_value="2026-11-18"),
+    ):
+        vh_src = VectaraHHEMSource()
+        assert vh_src.fetch()["m-a"].score == pytest.approx(95.0)
+        assert vh_src.board_updated_at == "2026-11-18"
+
+    # LiveBench release discovery + CSV fetch
+    def fake_lb_bytes(url: str) -> bytes:
+        if url.endswith("livebench.ai/"):
+            return b'<script src="./static/js/main.abc123.js"></script>'
+        if "main.abc123.js" in url:
+            return b'Yt=["20261014","20261106"]'
+        return b"model,long_agentic,reasoning\nm/a,78.0,82.0\n"
+
+    with (
+        patch("hull_core.model_selection.sources._get_bytes", side_effect=fake_lb_bytes),
+        patch(
+            "hull_core.model_selection.sources._get_json",
+            return_value={
+                "Long Agentic": ["long_agentic"],
+                "Reasoning": ["reasoning"],
+                "_overall_weights": {"Long Agentic": 2.0},
+            },
+        ),
+    ):
+        assert _discover_livebench_v2_release() == "20261106"
+        lb_src = LiveBenchV2Source()
+        assert lb_src.fetch()["m-a"].score == pytest.approx((78.0 * 2 + 82.0) / 3.0, rel=1e-4)
+        assert lb_src.board_updated_at == "2026-11-06"
+        lb_ag = LiveBenchV2AgenticSource()
+        assert lb_ag.fetch()["m-a"].score == pytest.approx(78.0)
+
+    # Scale SEAL & Scale Agentic SSR HTML multi-board aggregation
+    scale_sample = (
+        b'<p data-model-name="true">m/a high</p>'
+        b'<span class="text-ink">79.0</span><span class="text-neutral-600">\xc2\xb1<!-- -->2.0</span>'
+    )
+    with patch("hull_core.model_selection.sources._get_bytes", return_value=scale_sample):
+        assert ScaleSealSource().fetch()["m-a"].score == pytest.approx(79.0)
+        assert ScaleAgenticSource().fetch()["m-a"].score == pytest.approx(79.0)
+
+    # SystemOne-Bench results.json + meta.json
+    def fake_s1b_json(url: str):
+        if "meta.json" in url:
+            return {"models": {"r1": {"slug": "m/a", "run": "2026-11-11"}}}
+        return {"r1": {"all": {"acc": 0.71}}}
+
+    with patch("hull_core.model_selection.sources._get_json", side_effect=fake_s1b_json):
+        s1b_src = SystemOneBenchSource()
+        assert s1b_src.fetch()["m-a"].score == pytest.approx(71.0)
+        assert s1b_src.board_updated_at == "2026-11-11"
 
     json_sources = [
-        (S1MBSource(), {"data": [{"model": "m/a", "score": 70.0}]}),
-        (SystemOneBenchSource(), {"data": [{"model": "m/a", "score": 71.0}]}),
-        (RtebHoldoutSource(), {"data": [{"model": "m/a", "score": 72.0}]}),
-        (MtebV2Source(), {"data": [{"model": "m/a", "score": 73.0}]}),
-        (ViDoReV3Source(), {"data": [{"model": "m/a", "score": 74.0}]}),
-        (MtebV2CrossEncoderSource(), {"data": [{"model": "m/a", "score": 75.0}]}),
-        (AirBenchSource(), {"data": [{"model": "m/a", "score": 76.0}]}),
-        (LiveBenchV2Source(), {"data": [{"model": "m/a", "global_average": 77.0}]}),
-        (LiveBenchV2AgenticSource(), {"data": [{"model": "m/a", "agentic_average": 78.0}]}),
-        (ScaleSealSource(), {"data": [{"model": "m/a", "score": 79.0}]}),
-        (ScaleAgenticSource(), {"data": [{"model": "m/a", "pass_rate": 80.0}]}),
-        (OpenVLMSource(), {"data": [{"model": "m/a", "average": 81.0}]}),
+        (S1MBSource(), {"generatedAt": "2026-11-24T00:00:00Z", "data": [{"model": "m/a", "score": 70.0}]}),
+        (RtebHoldoutSource(), {"rows": [{"model": {"name": "m/a"}, "meanTask": 0.72}]}),
+        (MtebV2Source(), {"rows": [{"model": {"name": "m/a"}, "meanTask": 0.73}]}),
+        (ViDoReV3Source(), {"rows": [{"model": {"name": "m/a"}, "meanTask": 0.74}]}),
+        (MtebV2CrossEncoderSource(), {"rows": [{"model": {"name": "m/a"}, "meanTask": 0.75}]}),
+        (OpenVLMSource(), {"time": "20250917132916", "results": {"m/a": {"AI2D": {"Overall": 81.0}}}}),
     ]
     for src, payload in json_sources:
         with patch("hull_core.model_selection.sources._get_json", return_value=payload):
             out = src.fetch()
         assert "m-a" in out and out["m-a"].score is not None, src.name
+
+
+def test_wave2_parsers_edge_cases_and_fail_open():
+    # S1MB edge cases: out-of-range model/bench, missing metric, low coverage, non-dict items, tie score
+    s1mb_edge = {
+        "generatedAt": "2026-11-24T00:00:00Z",
+        "payload": {
+            "categories": [{"id": "english-v1", "benchmarks": ["b1", "b2", "b3", "b4"]}],
+            "benchmarks": [{"id": "b1"}, {"id": "b2"}, {"id": "b3"}, {"id": "b4"}],
+            "models": [
+                {"run_id": "r0", "model": {"id": "m/low-cov"}},
+                {"run_id": "r1", "model": {"id": "!!!"}},
+                {"run_id": "r2", "model": {"id": "m/ok"}},
+                {"run_id": "r3", "model": {"id": "m/ok"}},
+            ],
+            "results": [
+                "not-a-dict",
+                {"status": "complete", "model": 99, "benchmark": 0, "metrics": {"accuracy": 0.9}},
+                {"status": "complete", "model": 0, "benchmark": 0, "metrics": {}},  # no numeric metric
+                {"status": "complete", "model": 0, "benchmark": 0, "metrics": {"accuracy": 0.9}},  # n=1 < min_tasks(2)
+                {"status": "complete", "model": 1, "benchmark": 0, "metrics": {"accuracy": 0.9}},
+                {"status": "complete", "model": 1, "benchmark": 1, "metrics": {"accuracy": 0.9}},
+                {"status": "complete", "model": 2, "benchmark": 0, "metrics": {"accuracy": 0.8}},
+                {"status": "complete", "model": 2, "benchmark": 1, "metrics": {"accuracy": 0.8}},
+                {"status": "complete", "model": 3, "benchmark": 0, "metrics": {"accuracy": 0.7}},
+                {"status": "complete", "model": 3, "benchmark": 1, "metrics": {"accuracy": 0.7}},
+            ],
+        },
+    }
+    s1mb_out = _parse_s1mb_json(s1mb_edge)
+    assert list(s1mb_out) == ["m-ok"]
+    assert s1mb_out["m-ok"].score == pytest.approx(80.0)
+
+    # SystemOne-Bench edge cases + fail-open meta fetch
+    s1b_edge = {
+        "bad1": "not-a-dict",
+        "bad2": {"other": 1},
+        "bad_slug": {"all": {"acc": 0.5}},
+        "ok1": {"all": {"acc": 0.8}},
+        "ok2": {"all": {"acc": 0.7}},
+    }
+    s1b_meta = {"models": {"bad_slug": {"slug": "!!!"}, "ok1": {"slug": "m/ok"}, "ok2": {"slug": "m/ok"}}}
+    assert list(_parse_system_one_bench_json(s1b_edge, meta=s1b_meta)) == ["m-ok"]
+
+    def s1b_meta_fail(url: str):
+        if "meta.json" in url:
+            raise ConnectionError("meta down")
+        return {"ok1": {"all": {"acc": 0.75}}}
+
+    with patch("hull_core.model_selection.sources._get_json", side_effect=s1b_meta_fail):
+        assert SystemOneBenchSource().fetch()["ok1"].score == pytest.approx(75.0)
+
+    # MTEB backend edge cases: empty/malformed rows, missing name, missing score, invalid key, low task coverage
+    mteb_edge = {
+        "tasks": ["t1", "t2", "t3", "t4"],
+        "rows": [
+            "bad-row",
+            {"model": "not-a-dict"},
+            {"model": {"name": ""}},
+            {"model": {"name": "!!!"}, "meanTask": 0.5},
+            {"model": {"name": "m/low"}, "meanTask": None, "scoresByTask": {"t1": 0.9}},
+            {"model": {"name": "m/noscore"}, "meanTask": None},
+            {"model": {"name": "m/ok"}, "meanTask": 0.8},
+            {"model": {"name": "m/ok (alt)"}, "meanTask": 0.7},
+        ],
+    }
+    mteb_out = _parse_mteb_v2_json(mteb_edge)
+    assert list(mteb_out) == ["m-ok"]
+    assert mteb_out["m-ok"].score == pytest.approx(0.8)
+
+    # Epoch ECI edge cases: missing columns, invalid rows, blank slug
+    assert _parse_epoch_eci_csv("foo,bar\n1,2\n") == {}
+    assert _parse_epoch_eci_csv("Model,eci\n,100\n!!!,100\nGood,bad\n") == {}
+
+    # LiveBench discovery fallbacks + CSV edge cases + categories fail-open
+    with patch("hull_core.model_selection.sources._get_bytes", return_value=b"<html>no script</html>"):
+        assert _discover_livebench_v2_release() == "20261106"
+    with patch(
+        "hull_core.model_selection.sources._get_bytes",
+        side_effect=[b'<script src="./static/js/main.x.js"></script>', b"no release list"],
+    ):
+        assert _discover_livebench_v2_release() == "20261106"
+    with patch("hull_core.model_selection.sources._get_bytes", side_effect=ConnectionError("offline")):
+        assert _discover_livebench_v2_release() == "20261106"
+
+    assert _parse_livebench_v2_csv("foo,bar\n1,2\n") == {}
+    assert _parse_livebench_v2_csv("model,coding\n!!!,80\nm/empty,bad\n") == {}
+
+    with (
+        patch("hull_core.model_selection.sources._discover_livebench_v2_release", return_value="20261106"),
+        patch("hull_core.model_selection.sources._get_bytes", return_value=b"model,coding\nm/a,80.0\n"),
+        patch("hull_core.model_selection.sources._get_json", side_effect=ConnectionError("cat fail")),
+    ):
+        assert LiveBenchV2Source().fetch()["m-a"].score == pytest.approx(80.0)
+
+    # Scale HTML edge cases + fail-open board fetch
+    scale_bad = (
+        '<p data-model-name="true">no score here</p>'
+        '<p data-model-name="true">!!!</p><span class="text-ink">50.0</span>'
+        '<p data-model-name="true">m/a</p><span class="text-ink">bad</span>'
+    )
+    assert _parse_scale_html(scale_bad) == {}
+    calls = {"n": 0}
+
+    def scale_partial(_url: str) -> bytes:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("one board down")
+        return b'<p data-model-name="true">m/a</p><span class="text-ink">70.0</span>'
+
+    with patch("hull_core.model_selection.sources._get_bytes", side_effect=scale_partial):
+        out = ScaleSealSource().fetch()
+        assert out["m-a"].score == pytest.approx(70.0)
+        assert out["m-a"].score_ci is None
+
+    # Vectara HHEM edge cases: invalid JSON, JSON hallucination_rate, CSV consistency, trailing text after MD table, commit-date fail-open
+    assert _parse_vectara_hhem("{broken json") == {}
+    assert _parse_vectara_hhem(json.dumps([{"model": "m/a", "hallucination_rate": 0.05}]))[
+        "m-a"
+    ].score == pytest.approx(95.0)
+    assert _parse_vectara_hhem("model,factual_consistency\nm/a,94.0\n")["m-a"].score == pytest.approx(94.0)
+    md_trailing = (
+        "|Other|Col|\n|---|---|\n|x|y|\n\n"
+        "|Model|Hallucination Rate|Factual Consistency Rate|\n"
+        "|---|---:|---:|\n"
+        "|!!!|1.0%|99.0%|\n"
+        "|m/bad|bad|bad|\n"
+        "|m/ok|2.0%|98.0%|\n\n"
+        "Footer paragraph.\n"
+    )
+    assert list(_parse_vectara_hhem(md_trailing)) == ["m-ok"]
+    with (
+        patch(
+            "hull_core.model_selection.sources._get_bytes",
+            return_value=b"|Model|Factual Consistency Rate|\n|---|---:|\n|m/a|91%|\n",
+        ),
+        patch("hull_core.model_selection.sources._github_commit_date", side_effect=ConnectionError("gh rate limit")),
+    ):
+        vh = VectaraHHEMSource()
+        assert vh.fetch()["m-a"].score == pytest.approx(91.0)
+        assert vh.board_updated_at is None
+
+    # OpenVLM edge cases: non-dict item, empty scores, blank key
+    vlm_edge = {
+        "time": "20250917132916",
+        "results": {
+            "bad_item": "not-a-dict",
+            "no_scores": {"META": {}},
+            "!!!": {"AI2D": {"Overall": 80.0}},
+            "good": {"AI2D": {"Overall": 85.0}},
+        },
+    }
+    assert list(_parse_openvlm_json(vlm_edge)) == ["good"]
 
 
 # --- OpenRouter ZDR + Arena Style Control + AA v5.0.2 ------------------------

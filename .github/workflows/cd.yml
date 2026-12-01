@@ -31,8 +31,7 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   # Release lane: dispatch-only (release_type=beta, then stable); a push never releases.
@@ -56,8 +55,12 @@ jobs:
     name: Verify README registry metadata
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
@@ -75,6 +78,8 @@ jobs:
     name: Semantic Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     outputs:
       released: ${{ steps.release.outputs.released || steps.forced.outputs.released }}
       tag: ${{ steps.release.outputs.tag || steps.forced.outputs.tag }}
@@ -92,27 +97,25 @@ jobs:
         with:
           app-id: ${{ vars.CI_APP_ID }}
           private-key: ${{ secrets.CI_APP_KEY }}
+          permission-contents: write
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ steps.app-token.outputs.token }}
+          # Release job pushes via checkout auth and uploads zero artifacts.
+          token: ${{ steps.app-token.outputs.token }} # zizmor: ignore[artipacked]
           fetch-depth: 0
 
       # Version bump runs on the fork (orphan-tag + registry-collision guards).
-      # The publish step below stays upstream — the fork does not replace it.
-      - uses: n24q02m/better-semantic-release@77b49fa0e53dac77a29c6aa47500bae176f22ae4 # v1.13.2
+      # The fork also creates and publishes the GitHub Release. Nothing attaches an
+      # asset to it afterwards, and nothing may: once Immutable Releases is on, a
+      # published release refuses new assets (HTTP 422).
+      - uses: n24q02m/better-semantic-release@d41a1f201db5de6a912f20291806a56ff6e3ec42 # v1.15.0
         id: release
         if: inputs.publish_existing_tag == ''
         with:
           github_token: ${{ steps.app-token.outputs.token }}
           prerelease: ${{ env.RELEASE_TYPE == 'beta' }}
           prerelease_token: beta
-
-      - uses: python-semantic-release/publish-action@99d4062dd393b5a7a62c5fe9ed78fb364b5674f2 # v10.7.0
-        if: inputs.publish_existing_tag == '' && steps.release.outputs.released == 'true'
-        with:
-          github_token: ${{ steps.app-token.outputs.token }}
-          tag: ${{ steps.release.outputs.tag }}
 
       - name: Use existing tag (immutable-release recovery)
         id: forced
@@ -159,6 +162,8 @@ jobs:
       && vars.NOTIFY_DOWNSTREAM == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -176,17 +181,21 @@ jobs:
           # Scope to the target repo, nothing more.
           owner: n24q02m
           repositories: n24q02m
+          permission-actions: write
 
       - name: Dispatch core-update
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          SOURCE_REPO: ${{ github.repository }}
         run: |
           gh workflow run cd.yml -R n24q02m/n24q02m \
             -f job=core-update \
             -f 'core=n24q02m-hull' \
-            -f 'version=${{ needs.release.outputs.version }}' \
-            -f 'tag=${{ needs.release.outputs.tag }}' \
-            -f 'release_url=https://github.com/${{ github.repository }}/releases/tag/${{ needs.release.outputs.tag }}'
+            -f version="$RELEASE_VERSION" \
+            -f tag="$RELEASE_TAG" \
+            -f release_url="https://github.com/${SOURCE_REPO}/releases/tag/${RELEASE_TAG}"
 
   # ============================================================================
   # Publish to PyPI
@@ -210,8 +219,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: uv build
+        with:
+          enable-cache: false
+      - name: Set up Socket Firewall
+        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall
+      - run: sfw uv build
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
@@ -249,11 +265,14 @@ jobs:
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
       - name: Assert npm supports trusted publishing and version is in lockstep
         env:
@@ -271,7 +290,12 @@ jobs:
             exit 1
           fi
 
-      - run: bun install --frozen-lockfile
+      - name: Set up Socket Firewall
+        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall
+
+      - run: sfw bun install --frozen-lockfile
 
       - run: bun run build
 
@@ -286,9 +310,9 @@ jobs:
           node -e '
             const [{ files }] = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
             const tests = files.map((file) => file.path).filter((path) => path.includes(".test."))
-            for (const path of tests) console.log(`::error::npm package would ship test file ${path}`)
+            for (const path of tests) console.log("::error::npm package would ship test file " + path)
             if (tests.length > 0) process.exit(1)
-            console.log(`npm package: ${files.length} files, no test files`)
+            console.log("npm package: " + files.length + " files, no test files")
           ' "$RUNNER_TEMP/npm-pack.json"
 
       - name: Publish to npm
@@ -321,10 +345,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
 
       - name: Update server.json version
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
-          VERSION="${{ needs.release.outputs.version }}"
           jq --arg v "$VERSION" '
             .version = $v |
             .packages = [.packages[] |
@@ -383,6 +409,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
 
       - name: Rewrite project name back to hull-core with rename note
         run: |
@@ -401,7 +428,13 @@ jobs:
           head -10 pyproject.toml
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: uv build
+        with:
+          enable-cache: false
+      - name: Set up Socket Firewall
+        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall
+      - run: sfw uv build
 
       - name: Publish final hull-core to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1

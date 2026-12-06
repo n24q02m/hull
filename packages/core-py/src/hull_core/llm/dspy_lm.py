@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import dspy
 
-from hull_core.llm.transport import OPENROUTER_API_BASE, provider_params
+from hull_core.llm.transport import OPENROUTER_API_BASE, ZDRUnavailableError, provider_params
 
 
 def _routed_model(model: str) -> tuple[str, str]:
@@ -43,9 +44,18 @@ def build_lm(
     if provider == "openrouter":
         merged.setdefault("api_base", OPENROUTER_API_BASE)
         if zdr:
-            extra_body = dict(merged.get("extra_body") or {})
-            prov = dict(extra_body.get("provider") or {})
-            prov.setdefault("data_collection", "deny")
+            extra_body_raw = merged.get("extra_body")
+            if extra_body_raw is not None and not isinstance(extra_body_raw, Mapping):
+                raise ZDRUnavailableError("strict ZDR requires extra_body to be a mapping")
+            extra_body = dict(extra_body_raw or {})
+            prov_raw = extra_body.get("provider")
+            if prov_raw is not None and not isinstance(prov_raw, Mapping):
+                raise ZDRUnavailableError("strict ZDR requires extra_body.provider to be a mapping")
+            prov = dict(prov_raw or {})
+            dc = prov.get("data_collection")
+            if dc is not None and str(dc).lower() != "deny":
+                raise ZDRUnavailableError("strict ZDR requires provider.data_collection='deny'")
+            prov["data_collection"] = "deny"
             extra_body["provider"] = prov
             merged["extra_body"] = extra_body
     return dspy.LM(

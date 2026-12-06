@@ -152,9 +152,8 @@ exclude-dependencies = ["unclecode-litellm"]
 # (`uv lock`) and lock file maintenance (`uv lock --upgrade`) pick up releases
 # younger than the hold, and Renovate rejects the branch.
 exclude-newer = "7 days"
-# Exempt fastmcp from the 7-day hold so v4.2.7 security fixes (URI auth
-# canonicalization + TaskContextSnapshot repr redaction) resolve immediately.
-exclude-newer-package = { fastmcp = false, fastmcp-slim = false, fastmcp-tasks = false }
+# Exempt fastmcp and filelock from the 7-day hold so security fixes resolve immediately.
+exclude-newer-package = { fastmcp = false, fastmcp-slim = false, fastmcp-tasks = false, filelock = false }
 
 [tool.hatch.build.targets.wheel]
 packages = [

@@ -40,18 +40,24 @@ def _install_fake_invisible_core(monkeypatch: pytest.MonkeyPatch, seed_echo: dic
         calls["seed"] = seed
         return _Profile(screen=_Screen(width=1600, height=900), gpu=_Gpu())
 
-    def resolve_session_timezone(tz: str, proxy: Any) -> str:
-        calls["tz"] = tz
-        return "Europe/Berlin"
-
-    def decide_session_locale(requested: Any, *, proxy: Any = None) -> types.SimpleNamespace:
-        calls["locale"] = requested
-        return types.SimpleNamespace(primary="de-DE")
+    def prepare_session_geo(
+        timezone: str,
+        proxy: Any,
+        locale: str | None = "auto",
+        *,
+        seed: int | None = None,
+    ) -> types.SimpleNamespace:
+        calls["tz"] = timezone
+        calls["locale"] = locale
+        calls["geo_seed"] = seed
+        return types.SimpleNamespace(
+            timezone="Europe/Berlin",
+            locale=types.SimpleNamespace(primary="de-DE"),
+        )
 
     mod = types.ModuleType("invisible_core")
     mod.generate_profile = generate_profile  # ty: ignore[missing-attribute]
-    mod.resolve_session_timezone = resolve_session_timezone  # ty: ignore[missing-attribute]
-    mod.decide_session_locale = decide_session_locale  # ty: ignore[missing-attribute]
+    mod.prepare_session_geo = prepare_session_geo  # ty: ignore[missing-attribute]
     constants = types.ModuleType("invisible_core.constants")
     firefox_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0"
     constants.USER_AGENT = firefox_ua  # ty: ignore[missing-attribute]

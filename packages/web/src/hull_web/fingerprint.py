@@ -151,9 +151,8 @@ def build_identity(
     """
     try:
         from invisible_core import (  # ty: ignore[import-not-found]  # optional [identity] extra
-            decide_session_locale,
             generate_profile,
-            resolve_session_timezone,
+            prepare_session_geo,
         )
         from invisible_core.constants import (  # ty: ignore[import-not-found]
             OSCPU_OVERRIDE,
@@ -172,8 +171,9 @@ def build_identity(
     # per-seed field: one engine presents one Firefox. That is the point - the
     # UA in basic_http's headers and the UA the engine sends are the same string.
     try:
-        tz = resolve_session_timezone(timezone, proxy)
-        loc = decide_session_locale(locale, proxy=proxy).primary
+        geo = prepare_session_geo(timezone, proxy, locale, seed=seed)
+        tz = geo.timezone
+        loc = geo.locale.primary if geo.locale is not None else "en-US"
     except Exception as exc:
         # unresolvable (proxy, offline, missing mmdb). Identity stays coherent
         # with the documented en-US/UTC fallback instead of failing the build

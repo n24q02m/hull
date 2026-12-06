@@ -46,7 +46,7 @@ classifiers = [
 dependencies = [
     # FastMCP exposes `http_app(path, middleware, transport)` used to mount the
     # MCP Streamable HTTP endpoint; its transport layer is Starlette-based.
-    "fastmcp>=4.2.2,<5",
+    "fastmcp>=4.2.7,<5",
     "starlette>=0.41.0",
     "uvicorn>=0.30.0",
     "httpx>=0.28.1",
@@ -84,13 +84,13 @@ web = [
 # follows that pin; test_build_identity_against_real_invisible_core runs the
 # real API in CI and is what catches a breaking invisible-core release.
 identity = [
-    "invisible-core>=58.55",
+    "invisible-core>=70.83",
 ]
 # Stealth engine tier (dots' InvisiblePlaywright) behind BrowserProvider.
 # Optional and heavy: downloads its own sealed Firefox build on first launch
 # unless STEALTHFOX_BINARY points at one.
 invisible = [
-    "invisible-playwright>=0.51,<0.52",
+    "invisible-playwright>=0.60,<0.61",
 ]
 # model_selection MTEB leaderboard fetchers aggregate the public mteb/results
 # HF dataset, which ships as parquet — pyarrow is the reader (fail-open
@@ -136,7 +136,7 @@ dev = [
     "tach>=0.35.0,<1.0.0",
     # Task-worker identity tests drive a real SEP-2663 task (TasksExtension,
     # Docket worker, call_tool_task) through the HTTP app.
-    "fastmcp[tasks]>=4.2.2,<5",
+    "fastmcp[tasks]>=4.2.7,<5",
 ]
 
 [tool.uv]
@@ -152,6 +152,8 @@ exclude-dependencies = ["unclecode-litellm"]
 # (`uv lock`) and lock file maintenance (`uv lock --upgrade`) pick up releases
 # younger than the hold, and Renovate rejects the branch.
 exclude-newer = "7 days"
+# Exempt fastmcp and filelock from the 7-day hold so security fixes resolve immediately.
+exclude-newer-package = { fastmcp = false, fastmcp-slim = false, fastmcp-tasks = false, filelock = false }
 
 [tool.hatch.build.targets.wheel]
 packages = [

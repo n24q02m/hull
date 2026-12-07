@@ -5,7 +5,7 @@
  */
 
 import { join } from 'node:path'
-import Database from 'better-sqlite3'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { AccountError, CredentialExistsError, CredentialNotFoundError } from '../../src/storage/key-pool.js'
 import { SecretCipher } from '../../src/storage/key-pool-crypto.js'
@@ -159,7 +159,7 @@ describe('account rows', () => {
     const { store } = fixture()
     const registry = store.accounts()
     for (const id of ['blank', 'garbled', 'scalar']) registry.add({ provider: 'openrouter', name: id, accountId: id })
-    const raw = new Database(store.path)
+    const raw = new DatabaseSync(store.path)
     try {
       const set = raw.prepare('UPDATE provider_accounts SET labels = ? WHERE account_id = ?')
       set.run('', 'blank')

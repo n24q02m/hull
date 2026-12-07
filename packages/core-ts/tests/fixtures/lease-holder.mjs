@@ -5,15 +5,15 @@
 //
 // argv: <db path> <credential id> <pool clock now> <safety deadline ms>
 // Prints `ready` once the connection is open; stops on SIGTERM or the deadline.
-import Database from 'better-sqlite3'
+import { DatabaseSync } from 'node:sqlite'
 
 const [dbPath, idText, nowText, deadlineText] = process.argv.slice(2)
 const id = Number(idText)
 const now = Number(nowText)
 const deadline = Date.now() + Number(deadlineText)
 
-const db = new Database(dbPath)
-db.pragma('busy_timeout = 5000')
+const db = new DatabaseSync(dbPath)
+db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000')
 const take = db.prepare('UPDATE provider_credentials SET lease_until = ? WHERE id = ? AND lease_until <= ?')
 const drop = db.prepare('UPDATE provider_credentials SET lease_until = 0 WHERE id = ?')
 
@@ -36,7 +36,7 @@ function hold() {
 function cycle() {
   // A batch per tick so SIGTERM is still delivered between batches.
   for (let index = 0; index < 200; index += 1) {
-    if (take.run(now + 60, id, now).changes === 1) {
+    if (Number(take.run(now + 60, id, now).changes) === 1) {
       hold()
       drop.run(id)
     }

@@ -447,17 +447,17 @@ describe('buildCli — doctor subcommand', () => {
 
   it('fails on a runtime below the supported Node floor', async () => {
     const descriptor = Object.getOwnPropertyDescriptor(process.versions, 'node') as PropertyDescriptor
-    Object.defineProperty(process.versions, 'node', { ...descriptor, value: '22.11.9' })
+    Object.defineProperty(process.versions, 'node', { ...descriptor, value: '22.12.9' })
     try {
       const run = buildCli(SERVER, { serve: () => 0 })
       expect(await run(['doctor'])).toBe(1)
-      expect(logs.join('\n')).toContain('[fail] node 22.11.9 (expected >=22.12.0)')
+      expect(logs.join('\n')).toContain('[fail] node 22.12.9 (expected >=22.13.0)')
     } finally {
       Object.defineProperty(process.versions, 'node', descriptor)
     }
   })
 
-  it.each(['22.12.0', '22.13.0', '24.0.0'])('accepts Node %s at or above the floor', async (value) => {
+  it.each(['22.13.0', '22.14.0', '24.0.0'])('accepts Node %s at or above the floor', async (value) => {
     const descriptor = Object.getOwnPropertyDescriptor(process.versions, 'node') as PropertyDescriptor
     Object.defineProperty(process.versions, 'node', { ...descriptor, value })
     try {

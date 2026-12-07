@@ -42,9 +42,9 @@ import { PerPluginStore } from '../storage/per-plugin-store.js'
 import { tokenCliHandler } from '../token-auth/cli.js'
 
 // Node floor the package supports: mirrors `engines.node` in package.json
-// (`>=22.12.0`), and a test pins the two together so the doctor cannot reject a
+// (`>=22.13.0`), and a test pins the two together so the doctor cannot reject a
 // runtime the package itself accepts. TS analogue of core-py's `MIN_PYTHON`.
-export const MIN_NODE: readonly [number, number, number] = [22, 12, 0]
+export const MIN_NODE: readonly [number, number, number] = [22, 13, 0]
 
 function meetsNodeFloor(version: string): boolean {
   const parts = version.split('.').map(Number)

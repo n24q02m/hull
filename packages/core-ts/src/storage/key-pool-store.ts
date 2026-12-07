@@ -19,7 +19,7 @@
 
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import Database from 'better-sqlite3'
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { AccountRegistry } from './account-registry.js'
 import { getHomeDir } from './home-dir.js'
 import {
@@ -194,7 +194,7 @@ function makeCredential(row: CredentialRow, apiKey: string): Credential {
 /** Ordered provider credential pool plus named accounts, on local SQLite. */
 export class CredentialStore {
   readonly path: string
-  private readonly db: Database.Database
+  private readonly db: DatabaseSync
   private readonly cipher: SecretCipher
   private readonly clock: () => number
 
@@ -203,10 +203,28 @@ export class CredentialStore {
     this.clock = options.now ?? (() => Date.now() / 1000)
     this.cipher = options.cipher ?? new SecretCipher(credentialKeyPath(dbPath))
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 })
-    this.db = new Database(dbPath)
-    this.db.pragma('journal_mode = WAL')
-    this.db.pragma('busy_timeout = 5000')
+    this.db = new DatabaseSync(dbPath)
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;')
     this.db.exec(KEY_POOL_SCHEMA)
+  }
+
+  private runImmediate<T>(fn: () => T): T {
+    try {
+      this.db.exec('BEGIN IMMEDIATE')
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {
+        // No active transaction when BEGIN IMMEDIATE itself failed (e.g. SQLITE_BUSY).
+      }
+      if ((error as { errcode?: unknown }).errcode === 5) {
+        ;(error as { code?: string }).code = 'SQLITE_BUSY'
+      }
+      throw error
+    }
   }
 
   now(): number {
@@ -214,7 +232,9 @@ export class CredentialStore {
   }
 
   close(): void {
-    this.db.close()
+    if (this.db.isOpen) {
+      this.db.close()
+    }
   }
 
   // -- row mapping ------------------------------------------------------
@@ -246,17 +266,17 @@ export class CredentialStore {
   }
 
   private row(credentialId: number): CredentialRow {
-    const row = this.db
-      .prepare<[number], CredentialRow>(`SELECT ${COLUMNS} FROM provider_credentials WHERE id = ?`)
-      .get(credentialId)
+    const row = this.db.prepare(`SELECT ${COLUMNS} FROM provider_credentials WHERE id = ?`).get(credentialId) as
+      | CredentialRow
+      | undefined
     if (!row) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
     return row
   }
 
   private requireAccount(accountId: string, provider: string): AccountRow {
-    const row = this.db
-      .prepare<[string], AccountRow>('SELECT * FROM provider_accounts WHERE account_id = ?')
-      .get(accountId)
+    const row = this.db.prepare('SELECT * FROM provider_accounts WHERE account_id = ?').get(accountId) as
+      | AccountRow
+      | undefined
     if (!row) throw new AccountError(`unknown account ${JSON.stringify(accountId)}; add it first`)
     if (row.provider !== provider) {
       throw new AccountError(
@@ -268,10 +288,8 @@ export class CredentialStore {
 
   private rejectDuplicate(provider: string, accountId: string | null, apiKey: string): void {
     const rows = this.db
-      .prepare<[string, string | null], { secret: string }>(
-        'SELECT secret FROM provider_credentials WHERE provider = ? AND account_id IS ?'
-      )
-      .all(provider, accountId)
+      .prepare('SELECT secret FROM provider_credentials WHERE provider = ? AND account_id IS ?')
+      .all(provider, accountId) as Array<{ secret: string }>
     for (const row of rows) {
       let existing: string
       try {
@@ -300,58 +318,63 @@ export class CredentialStore {
     const model = optional(input.model)
     const secret = this.cipher.encrypt(apiKey)
     const hint = keyHint(apiKey)
-    const write = this.db.transaction((): CredentialRow => {
-      if (accountId !== null) this.requireAccount(accountId, provider)
-      this.rejectDuplicate(provider, accountId, apiKey)
-      let priority = input.priority ?? null
-      if (priority === null || priority === undefined) {
-        const next = this.db
-          .prepare<[string, string | null], { next: number }>(
-            'SELECT COALESCE(MAX(priority), -1) + 1 AS next FROM provider_credentials WHERE provider = ? AND account_id IS ?'
+    return this.toCredential(
+      this.runImmediate((): CredentialRow => {
+        if (accountId !== null) this.requireAccount(accountId, provider)
+        this.rejectDuplicate(provider, accountId, apiKey)
+        let priority = input.priority ?? null
+        if (priority === null || priority === undefined) {
+          const next = this.db
+            .prepare(
+              'SELECT COALESCE(MAX(priority), -1) + 1 AS next FROM provider_credentials WHERE provider = ? AND account_id IS ?'
+            )
+            .get(provider, accountId) as { next: number } | undefined
+          priority = next?.next ?? 0
+        }
+        const result = this.db
+          .prepare(
+            'INSERT INTO provider_credentials ' +
+              '(provider, account_id, label, base_url, model, secret, key_hint, priority) ' +
+              'VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
           )
-          .get(provider, accountId)
-        priority = next?.next ?? 0
-      }
-      const result = this.db
-        .prepare<[string, string | null, string | null, string, string | null, string, string, number]>(
-          'INSERT INTO provider_credentials ' +
-            '(provider, account_id, label, base_url, model, secret, key_hint, priority) ' +
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        )
-        .run(provider, accountId, label, baseUrl, model, secret, hint, priority)
-      return this.row(Number(result.lastInsertRowid))
-    })
-    return this.toCredential(write.immediate())
+          .run(provider, accountId, label, baseUrl, model, secret, hint, priority)
+        return this.row(Number(result.lastInsertRowid))
+      })
+    )
   }
 
   removeCredential(credentialId: number): void {
-    const result = this.db.prepare<[number]>('DELETE FROM provider_credentials WHERE id = ?').run(credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    const result = this.db.prepare('DELETE FROM provider_credentials WHERE id = ?').run(credentialId)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   setPriority(credentialId: number, priority: number): void {
     const result = this.db
-      .prepare<[number, number]>(`UPDATE provider_credentials SET priority = ?, ${TOUCH} WHERE id = ?`)
+      .prepare(`UPDATE provider_credentials SET priority = ?, ${TOUCH} WHERE id = ?`)
       .run(priority, credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   /** Clear disabled/cooldown/failure state after an operator fixes the key. */
   enable(credentialId: number): void {
     const result = this.db
-      .prepare<[number]>(
+      .prepare(
         `UPDATE provider_credentials SET disabled = 0, last_status = NULL, failure_count = 0, ` +
           `cooldown_until = 0, lease_until = 0, ${TOUCH} WHERE id = ?`
       )
       .run(credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   disable(credentialId: number): void {
     const result = this.db
-      .prepare<[number]>(`UPDATE provider_credentials SET disabled = 1, lease_until = 0, ${TOUCH} WHERE id = ?`)
+      .prepare(`UPDATE provider_credentials SET disabled = 1, lease_until = 0, ${TOUCH} WHERE id = ?`)
       .run(credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   /** Clear rotation state for one provider (or every provider); returns rows matched. */
@@ -359,10 +382,8 @@ export class CredentialStore {
     const sql =
       'UPDATE provider_credentials SET disabled = 0, last_status = NULL, failure_count = 0, ' +
       `cooldown_until = 0, lease_until = 0, ${TOUCH}`
-    const result = provider
-      ? this.db.prepare<[string]>(`${sql} WHERE provider = ?`).run(provider)
-      : this.db.prepare(sql).run()
-    return result.changes
+    const result = provider ? this.db.prepare(`${sql} WHERE provider = ?`).run(provider) : this.db.prepare(sql).run()
+    return Number(result.changes)
   }
 
   // -- reads ------------------------------------------------------------
@@ -370,21 +391,19 @@ export class CredentialStore {
   /** Every decrypted entry (all accounts), ordered by provider/priority/id. */
   credentials(provider?: string): Credential[] {
     const sql = `SELECT ${COLUMNS} FROM provider_credentials`
-    const rows = provider
-      ? this.db
-          .prepare<[string], CredentialRow>(`${sql} WHERE provider = ? ORDER BY provider, priority, id`)
-          .all(provider)
-      : this.db.prepare<[], CredentialRow>(`${sql} ORDER BY provider, priority, id`).all()
+    const rows = (provider
+      ? this.db.prepare(`${sql} WHERE provider = ? ORDER BY provider, priority, id`).all(provider)
+      : this.db.prepare(`${sql} ORDER BY provider, priority, id`).all()) as unknown as CredentialRow[]
     return rows.map((row) => this.toCredential(row))
   }
 
   /** The rotation pool for one provider/account scope, in priority order. */
   poolCredentials(provider: string, accountId: string | null = null): Credential[] {
     const rows = this.db
-      .prepare<[string, string | null], CredentialRow>(
+      .prepare(
         `SELECT ${COLUMNS} FROM provider_credentials WHERE provider = ? AND account_id IS ? ORDER BY priority, id`
       )
-      .all(required(provider, 'provider'), optional(accountId))
+      .all(required(provider, 'provider'), optional(accountId)) as unknown as CredentialRow[]
     return rows.map((row) => this.toCredential(row))
   }
 
@@ -392,21 +411,19 @@ export class CredentialStore {
   health(provider?: string): CredentialHealth[] {
     const now = this.clock()
     const sql = `SELECT ${COLUMNS} FROM provider_credentials`
-    const rows = provider
-      ? this.db
-          .prepare<[string], CredentialRow>(`${sql} WHERE provider = ? ORDER BY provider, priority, id`)
-          .all(provider)
-      : this.db.prepare<[], CredentialRow>(`${sql} ORDER BY provider, priority, id`).all()
+    const rows = (provider
+      ? this.db.prepare(`${sql} WHERE provider = ? ORDER BY provider, priority, id`).all(provider)
+      : this.db.prepare(`${sql} ORDER BY provider, priority, id`).all()) as unknown as CredentialRow[]
     return rows.map((row) => this.toHealth(row, now))
   }
 
   poolHealth(provider: string, accountId: string | null = null): CredentialHealth[] {
     const now = this.clock()
     const rows = this.db
-      .prepare<[string, string | null], CredentialRow>(
+      .prepare(
         `SELECT ${COLUMNS} FROM provider_credentials WHERE provider = ? AND account_id IS ? ORDER BY priority, id`
       )
-      .all(required(provider, 'provider'), optional(accountId))
+      .all(required(provider, 'provider'), optional(accountId)) as unknown as CredentialRow[]
     return rows.map((row) => this.toHealth(row, now))
   }
 
@@ -420,10 +437,12 @@ export class CredentialStore {
 
   private diagnoseAt(provider: string, accountId: string | null, now: number): PoolDiagnostics {
     const rows = this.db
-      .prepare<[string, string | null], Pick<CredentialRow, 'disabled' | 'cooldown_until' | 'lease_until'>>(
+      .prepare(
         'SELECT disabled, cooldown_until, lease_until FROM provider_credentials WHERE provider = ? AND account_id IS ?'
       )
-      .all(required(provider, 'provider'), optional(accountId))
+      .all(required(provider, 'provider'), optional(accountId)) as Array<
+      Pick<CredentialRow, 'disabled' | 'cooldown_until' | 'lease_until'>
+    >
     const disabled = rows.filter((row) => row.disabled).length
     const cooling = rows.filter((row) => !row.disabled && row.cooldown_until > now).map((row) => row.cooldown_until)
     const leased = rows.filter((row) => !row.disabled && row.cooldown_until <= now && row.lease_until > now).length
@@ -462,37 +481,38 @@ export class CredentialStore {
   ): [Credential, null] | [null, PoolDiagnostics] {
     const excluded = [...new Set(options.exclude ?? [])]
     let sql = `SELECT ${COLUMNS} FROM provider_credentials WHERE provider = ? AND account_id IS ? AND disabled = 0 AND cooldown_until <= ? AND lease_until <= ?`
-    const params: unknown[] = [required(provider, 'provider'), optional(accountId), options.now, options.now]
+    const params: SQLInputValue[] = [required(provider, 'provider'), optional(accountId), options.now, options.now]
     if (excluded.length > 0) {
       sql += ` AND id NOT IN (${excluded.map(() => '?').join(',')})`
       params.push(...excluded)
     }
     sql += ' ORDER BY priority, id LIMIT 1'
-    const lease = this.db.transaction((): [Credential, null] | [null, PoolDiagnostics] => {
-      const row = this.db.prepare<unknown[], CredentialRow>(sql).get(...params)
+    return this.runImmediate((): [Credential, null] | [null, PoolDiagnostics] => {
+      const row = this.db.prepare(sql).get(...params) as CredentialRow | undefined
       if (!row) return [null, this.diagnoseAt(provider, accountId, options.now)]
       this.db
-        .prepare<[number, number]>(`UPDATE provider_credentials SET lease_until = ?, ${TOUCH} WHERE id = ?`)
+        .prepare(`UPDATE provider_credentials SET lease_until = ?, ${TOUCH} WHERE id = ?`)
         .run(options.now + options.leaseSeconds, row.id)
       return [this.toCredential(row), null]
     })
-    return lease.immediate()
   }
 
   releaseLease(credentialId: number): void {
     const result = this.db
-      .prepare<[number]>(`UPDATE provider_credentials SET lease_until = 0, ${TOUCH} WHERE id = ?`)
+      .prepare(`UPDATE provider_credentials SET lease_until = 0, ${TOUCH} WHERE id = ?`)
       .run(credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   recordSuccess(credentialId: number): void {
     const result = this.db
-      .prepare<[number]>(
+      .prepare(
         `UPDATE provider_credentials SET last_status = 200, failure_count = 0, cooldown_until = 0, lease_until = 0, ${TOUCH} WHERE id = ?`
       )
       .run(credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   recordFailure(
@@ -501,13 +521,14 @@ export class CredentialStore {
     options: { now?: number; cooldownUntil?: number | null; disable?: boolean } = {}
   ): void {
     const result = this.db
-      .prepare<[number | null, number | null, number, number]>(
+      .prepare(
         'UPDATE provider_credentials SET last_status = ?, failure_count = failure_count + 1, ' +
           'cooldown_until = COALESCE(?, cooldown_until), ' +
           `disabled = CASE WHEN ? THEN 1 ELSE disabled END, lease_until = 0, ${TOUCH} WHERE id = ?`
       )
       .run(status, options.cooldownUntil ?? null, options.disable ? 1 : 0, credentialId)
-    if (result.changes === 0) throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
+    if (Number(result.changes) === 0)
+      throw new CredentialNotFoundError(`no provider credential with id ${credentialId}`)
   }
 
   // -- accounts ---------------------------------------------------------
@@ -517,21 +538,23 @@ export class CredentialStore {
   }
 
   accountRows(): AccountRow[] {
-    return this.db.prepare<[], AccountRow>('SELECT * FROM provider_accounts ORDER BY provider, name').all()
+    return this.db.prepare('SELECT * FROM provider_accounts ORDER BY provider, name').all() as unknown as AccountRow[]
   }
 
   accountRow(accountId: string): AccountRow | undefined {
-    return this.db.prepare<[string], AccountRow>('SELECT * FROM provider_accounts WHERE account_id = ?').get(accountId)
+    return this.db.prepare('SELECT * FROM provider_accounts WHERE account_id = ?').get(accountId) as
+      | AccountRow
+      | undefined
   }
 
   accountRowsByName(name: string): AccountRow[] {
-    return this.db.prepare<[string], AccountRow>('SELECT * FROM provider_accounts WHERE name = ?').all(name)
+    return this.db.prepare('SELECT * FROM provider_accounts WHERE name = ?').all(name) as unknown as AccountRow[]
   }
 
   insertAccount(account: Account): void {
     try {
       this.db
-        .prepare<[string, string, string, string | null, string | null, string]>(
+        .prepare(
           'INSERT INTO provider_accounts (account_id, provider, name, email, workspace, labels) VALUES (?, ?, ?, ?, ?, ?)'
         )
         .run(
@@ -558,18 +581,18 @@ export class CredentialStore {
     values: { name: string; email: string | null; workspace: string | null; labelsJson: string }
   ): void {
     const result = this.db
-      .prepare<[string, string | null, string | null, string, string]>(
+      .prepare(
         `UPDATE provider_accounts SET name = ?, email = ?, workspace = ?, labels = ?, ${TOUCH} WHERE account_id = ?`
       )
       .run(values.name, values.email, values.workspace, values.labelsJson, accountId)
-    if (result.changes === 0) throw new AccountError(`unknown account ${JSON.stringify(accountId)}`)
+    if (Number(result.changes) === 0) throw new AccountError(`unknown account ${JSON.stringify(accountId)}`)
   }
 
   deleteAccountRow(accountId: string, options: { dropCredentials?: boolean } = {}): void {
-    const remove = this.db.transaction((): void => {
+    this.runImmediate((): void => {
       const count = this.db
-        .prepare<[string], { n: number }>('SELECT COUNT(*) AS n FROM provider_credentials WHERE account_id = ?')
-        .get(accountId)
+        .prepare('SELECT COUNT(*) AS n FROM provider_credentials WHERE account_id = ?')
+        .get(accountId) as { n: number } | undefined
       const total = count?.n ?? 0
       if (total > 0 && !options.dropCredentials) {
         throw new AccountError(
@@ -577,11 +600,10 @@ export class CredentialStore {
             'to delete them with the account'
         )
       }
-      this.db.prepare<[string]>('DELETE FROM provider_credentials WHERE account_id = ?').run(accountId)
-      const result = this.db.prepare<[string]>('DELETE FROM provider_accounts WHERE account_id = ?').run(accountId)
-      if (result.changes === 0) throw new AccountError(`unknown account ${JSON.stringify(accountId)}`)
+      this.db.prepare('DELETE FROM provider_credentials WHERE account_id = ?').run(accountId)
+      const result = this.db.prepare('DELETE FROM provider_accounts WHERE account_id = ?').run(accountId)
+      if (Number(result.changes) === 0) throw new AccountError(`unknown account ${JSON.stringify(accountId)}`)
     })
-    remove.immediate()
   }
 
   // -- pools ------------------------------------------------------------

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import Database from 'better-sqlite3'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { AccountError, CredentialExistsError, CredentialNotFoundError } from '../../src/storage/key-pool.js'
 import {
@@ -22,7 +22,7 @@ afterEach(() => {
 describe('schema and encryption at rest', () => {
   it('adds tables without disturbing an older database', () => {
     const path = join(fixture().dir, 'legacy.db')
-    const legacy = new Database(path)
+    const legacy = new DatabaseSync(path)
     legacy.exec('CREATE TABLE kv (namespace TEXT, key TEXT, value TEXT)')
     legacy.prepare('INSERT INTO kv VALUES (?, ?, ?)').run('old', 'k', 'v')
     legacy.close()
@@ -35,13 +35,12 @@ describe('schema and encryption at rest', () => {
     } finally {
       second.close()
     }
-    const raw = new Database(path)
+    const raw = new DatabaseSync(path)
     try {
-      expect(raw.prepare('SELECT value FROM kv').get()).toEqual({ value: 'v' })
-      const tables = raw
-        .prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type='table'")
-        .all()
-        .map((row) => row.name)
+      expect({ ...(raw.prepare('SELECT value FROM kv').get() as { value: string }) }).toEqual({ value: 'v' })
+      const tables = (
+        raw.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
+      ).map((row) => row.name)
       expect(tables).toEqual(expect.arrayContaining(['kv', 'provider_accounts', 'provider_credentials']))
     } finally {
       raw.close()
@@ -54,9 +53,9 @@ describe('schema and encryption at rest', () => {
     const credential = store.addCredential({ provider: 'openrouter', apiKey: SECRET, baseUrl: BASE_URL })
     expect(credential.apiKey).toBe(SECRET)
     expect(credential.keyHint).toBe('…0001')
-    const raw = new Database(join(fixture().dir, 'hull.db'))
+    const raw = new DatabaseSync(join(fixture().dir, 'hull.db'))
     try {
-      const row = raw.prepare<[], { secret: string }>('SELECT secret FROM provider_credentials').get()
+      const row = raw.prepare('SELECT secret FROM provider_credentials').get() as { secret: string } | undefined
       expect(row).toBeDefined()
       if (!row) throw new Error('credential row missing')
       expect(row.secret.startsWith('v1:')).toBe(true)

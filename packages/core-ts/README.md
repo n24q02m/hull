@@ -14,7 +14,7 @@ npm install @n24q02m/hull
 bun add @n24q02m/hull
 ```
 
-Requirements: Node.js >= 24.21.0. The package is ESM only and ships its own
+Requirements: Node.js >= 22.13.0. The package is ESM only and ships its own
 TypeScript declarations.
 
 ## Subpath exports
@@ -25,21 +25,24 @@ subpath:
 | Import path | Provides |
 |---|---|
 | `@n24q02m/hull` | Everything below, plus `buildCli` (console-script subcommand dispatch around a server entry point) and `tryOpenBrowser` |
-| `@n24q02m/hull/transport` | `runHttpServer` (local HTTP server with routes), `StreamableHTTPServer` (MCP Streamable HTTP transport), `jsonResponse` |
+| `@n24q02m/hull/transport` | `runHttpServer` (local HTTP server with routes, CORS, and token-table auth) |
 | `@n24q02m/hull/crypto` | AES `encrypt` / `decrypt`, ECDH `generateKeyPair` / `deriveSharedSecret` / `exportPublicKey` / `importPublicKey`, key derivation `deriveAesKey` |
-| `@n24q02m/hull/storage` | `atomicWriteFile`, credential backends (`LocalFsBackend`, `InMemoryBackend`, `backendFromEnv`), encrypted credential read/write/delete and config import/export, `PerPluginStore`, data dir helpers (`dataDir`, `dataDirCandidates`, `legacyDataDirs`), `resolveConfig` (environment variables, then stored config, then defaults), machine identity helpers, and the provider key pool (`CredentialStore`, `KeyPool`, `AccountRegistry`, `SecretCipher`) |
+| `@n24q02m/hull/storage` | `atomicWriteFile`, credential backends (`LocalFsBackend`, `InMemoryBackend`, `backendFromEnv`), encrypted credential read/write/delete and config import/export, `PerPluginStore`, data dir helpers (`n24q02mBaseDir`, `dataDir`, `dataDirCandidates`, `legacyDataDirs`, `resolveProfile`, `migrateLegacyDataDir`), `NamedAccountRegistry`, `resolveConfig`, machine identity helpers, and the provider key pool (`CredentialStore`, `KeyPool`, `AccountRegistry`, `SecretCipher`) |
 | `@n24q02m/hull/token-auth` | Token-table HTTP auth: `Authenticator`, `hashToken` / `verifyToken`, `loadUsers`, `currentUser`, `ensurePathAllowed`, `guardRequest`, `SlidingWindowLimiter`, `tokenCliHandler` |
-| `@n24q02m/hull/skills` | `attachSkillsProvider` (load a skills directory into an SDK `SkillCatalog` and attach it), the digest guard (`computeSkillDigests`, `writeSkillDigests`, `verifySkillDigests`, `SkillIntegrityError`, `SKILLS_DIGEST_FILENAME`), and the SDK's `loadSkills`, `SkillCatalogError` and `SKILLS_EXTENSION_ID` |
+| `@n24q02m/hull/skills` | `attachSkillsProvider` (load a skills directory into an SDK `SkillCatalog` and attach it), the digest guard (`computeSkillDigests`, `writeSkillDigests`, `verifySkillDigests`, `SkillIntegrityError`, `SKILLS_DIGEST_FILENAME`), and the SDK's `loadSkills`, `SkillCatalogError` |
+| `@n24q02m/hull/extensions` | MCP 2026-07-28 HTTP headers & CORS helper (`applyMcpCorsHeaders`), `io.modelcontextprotocol/files` payload builder (`buildFilePayload`), and `elicitWithFallback` |
 
 ## Credential storage layout
 
 `PerPluginStore` keeps one AES-256-GCM encrypted blob per plugin slug (for
-example `wet`) under a short, machine-bound data dir:
+example `wet`) under a short, machine-bound data dir (`~/.n24q02m`, overridable
+via `N24Q02M_HOME` or `N24Q02M_USE_XDG=1`):
 
 ```text
-~/.<plugin>/config.json              single-user credentials
-~/.<plugin>/.secret                  single-user machine key (32 bytes, 0600)
-~/.<plugin>/subs/<sub>/config.json   HTTP multi-user credentials, one per sub
+~/.n24q02m/<plugin>/config.json                            single-user credentials (default profile)
+~/.n24q02m/<plugin>/profiles/<prof>/config.json            single-user named profile
+~/.n24q02m/<plugin>/.secret                                single-user machine key (32 bytes, 0600)
+~/.n24q02m/<plugin>/subs/<sub>/config.json                 HTTP multi-user credentials, one per sub
 ```
 
 Multi-user blobs use a key derived with scrypt from the `CREDENTIAL_SECRET`
@@ -51,14 +54,15 @@ Credentials written by earlier releases stay readable, so upgrading does not
 require signing in again. With the default `LocalFsBackend`, `load()` checks
 these dirs in order, and the first one holding a blob decides the result:
 
-1. `~/.<plugin>/` (current)
-2. `~/.<plugin>-mcp/`
-3. `~/.better-<plugin>-mcp/`
+1. `~/.n24q02m/<plugin>/` (current)
+2. `~/.<plugin>/` (legacy v1)
+3. `~/.<plugin>-mcp/`
+4. `~/.better-<plugin>-mcp/`
 
 A legacy blob is decrypted with that legacy dir's own key material (its
-`.secret`, or the salt `better-<plugin>:<sub>` for the third layout). Legacy
-dirs are only read, never written. The next `save()` writes to `~/.<plugin>/`,
-and from then on the new copy takes precedence. `clear()` removes the blob
+`.secret`, or the salt `better-<plugin>:<sub>` for the fourth layout). Legacy
+dirs are only read, never written. The next `save()` writes to
+`~/.n24q02m/<plugin>/`, and from then on the new copy takes precedence. `clear()` removes the blob
 from every location. A corrupt blob is reported as corrupt; the store does
 not fall back to an older copy behind it. Injected backends (`InMemoryBackend`,
 a `LocalFsBackend` with a custom `baseDir`) are used as the

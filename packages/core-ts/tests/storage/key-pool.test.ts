@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import {
   type Credential,
@@ -456,7 +456,7 @@ describe('failures that are not provider errors', () => {
     // the pool counts still read (WAL), the lease transaction cannot start.
     fixture().seed(1)
     const pool = fixture().store.pool('openrouter')
-    const holder = new Database(fixture().store.path)
+    const holder = new DatabaseSync(fixture().store.path)
     holder.exec('BEGIN IMMEDIATE')
     try {
       const calls: number[] = []

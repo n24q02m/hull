@@ -2,3 +2,23 @@
 id = "GHSA-w8v5-vhqr-4h9v"
 ignoreUntil = 2027-03-01
 reason = "diskcache 5.6.3 is the latest upstream PyPI release with no fix available for CVE-2025-69872 (PYSEC-2026-2447, unsafe default pickle deserialization requiring local write access to the cache directory); transitive dependency of dspy 3.5.0 (latest PyPI release, optional [dspy] extra and dev group); remove once diskcache ships a fixed release or dspy drops diskcache"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4403"
+effectiveUntil = 2027-03-15
+reason = "orjson 3.12.0 has no fixed upstream release (PyPI latest 3.13.0 is also affected); transitive dependency of dspy 3.5.0 ([dspy] extra and dev group) and langgraph-sdk/langsmith ([web] extra); remove once orjson ships a fixed release"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4404"
+effectiveUntil = 2027-03-15
+reason = "orjson 3.12.0 has no fixed upstream release (PyPI latest 3.13.0 is also affected); transitive dependency of dspy 3.5.0 ([dspy] extra and dev group) and langgraph-sdk/langsmith ([web] extra); remove once orjson ships a fixed release"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4405"
+effectiveUntil = 2027-03-15
+reason = "orjson 3.12.0 has no fixed upstream release (PyPI latest 3.13.0 is also affected); transitive dependency of dspy 3.5.0 ([dspy] extra and dev group) and langgraph-sdk/langsmith ([web] extra); remove once orjson ships a fixed release"
+
+[[IgnoredVulns]]
+id = "PYSEC-2026-4406"
+effectiveUntil = 2027-03-15
+reason = "orjson 3.12.0 has no fixed upstream release (PyPI latest 3.13.0 is also affected); transitive dependency of dspy 3.5.0 ([dspy] extra and dev group) and langgraph-sdk/langsmith ([web] extra); remove once orjson ships a fixed release"

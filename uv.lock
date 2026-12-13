@@ -2856,7 +2856,7 @@ wheels = [
 
 [[package]]
 name = "n24q02m-hull"
-version = "0.15.2b1"
+version = "0.15.2"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

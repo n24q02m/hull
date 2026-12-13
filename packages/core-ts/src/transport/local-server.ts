@@ -16,8 +16,8 @@ import type { AddressInfo } from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
-import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node'
-import { isInitializeRequest, type McpServer } from '@modelcontextprotocol/server'
+import { NodeStreamableHTTPServerTransport, toNodeHandler, toWebRequest } from '@modelcontextprotocol/node'
+import { createMcpHandler, isInitializeRequest, isLegacyRequest, type McpServer } from '@modelcontextprotocol/server'
 import { applyMcpCorsHeaders } from '../extensions/index.js'
 import { refreshLockTimestamp, sweepStaleLocks, writeLockFile } from '../lifecycle/lock.js'
 import { Authenticator, type HttpAuthConfig } from '../token-auth/authenticator.js'
@@ -94,6 +94,8 @@ export async function runHttpServer(
 
   const transports = new Map<string, NodeStreamableHTTPServerTransport>()
   const servers = new Map<string, McpServer>()
+  const modernHandler = createMcpHandler(serverFactory, { legacy: 'reject' })
+  const modernNodeHandler = toNodeHandler(modernHandler)
 
   /** JSON-RPC error envelope, shaped like core-py's session manager replies. */
   function jsonRpcError(res: ServerResponse, status: number, code: number, message: string): void {
@@ -147,6 +149,11 @@ export async function runHttpServer(
     const parsed = await readBootstrapBody(req)
     if (!parsed.ok) {
       jsonRpcError(res, parsed.status, parsed.code, parsed.message)
+      return
+    }
+    const probe = await toWebRequest(req, parsed.body)
+    if (!(await isLegacyRequest(probe, parsed.body))) {
+      await modernNodeHandler(req, res, parsed.body)
       return
     }
     if (!isInitializeRequest(parsed.body)) {
@@ -249,6 +256,11 @@ export async function runHttpServer(
     port: actualPort,
     host,
     close: async () => {
+      try {
+        await modernHandler.close()
+      } catch {
+        /* best-effort cleanup */
+      }
       for (const transport of transports.values()) {
         try {
           await transport.close()

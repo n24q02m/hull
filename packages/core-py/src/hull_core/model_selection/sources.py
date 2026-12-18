@@ -27,7 +27,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -1251,6 +1251,11 @@ def _parse_jevals_board(data: dict[str, Any]) -> dict[str, SourceRecord]:
     return records
 
 
+def _today_utc() -> date:
+    """Return current UTC calendar date (extracted for deterministic test patching)."""
+    return datetime.now(UTC).date()
+
+
 class JevalsSource(_BaseSource):
     """jevals.com decision board (profile ``decision``, 2026-10-09).
 
@@ -1293,7 +1298,7 @@ class JevalsSource(_BaseSource):
         if citation:
             self.attribution = f"Source: {citation}"
         try:
-            age_days = (datetime.now(UTC).date() - datetime.fromisoformat(as_of).date()).days
+            age_days = (_today_utc() - datetime.fromisoformat(as_of).date()).days
         except ValueError:
             age_days = 0
         if age_days > JEVALS_STATIC_ANCHOR_DAYS:

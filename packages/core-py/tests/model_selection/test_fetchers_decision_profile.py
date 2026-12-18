@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -174,6 +175,10 @@ def test_jevals_source_resolution_attribution_staleness(monkeypatch):
         raise AssertionError(f"unexpected fetch {url}")
 
     monkeypatch.setattr(
+        "hull_core.model_selection.sources._today_utc",
+        lambda: date(2026, 10, 5),
+    )
+    monkeypatch.setattr(
         "hull_core.model_selection.sources._get_bytes",
         lambda url, **_kw: _fixture("jevals_home.html"),
     )
@@ -204,6 +209,10 @@ def test_jevals_staleness_guard_reports_static_anchor(monkeypatch):
         raise AssertionError(f"unexpected fetch {url}")
 
     monkeypatch.setattr(
+        "hull_core.model_selection.sources._today_utc",
+        lambda: date(2026, 10, 5),
+    )
+    monkeypatch.setattr(
         "hull_core.model_selection.sources._get_bytes",
         lambda url, **_kw: _fixture("jevals_home.html"),
     )
@@ -216,6 +225,36 @@ def test_jevals_staleness_guard_reports_static_anchor(monkeypatch):
     ms._fetch_source(src, None, False, status)
     assert status["jevals"]["status"] == "degraded"
     assert "static_anchor" in status["jevals"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("today", "expect_degraded"),
+    [
+        (date(2026, 12, 17), False),  # 90 days after 2026-09-18 -> fresh boundary
+        (date(2026, 12, 18), True),  # 91 days after 2026-09-18 -> static_anchor
+    ],
+)
+def test_jevals_staleness_guard_90_day_boundary(monkeypatch, today: date, expect_degraded: bool):
+    monkeypatch.setattr("hull_core.model_selection.sources._today_utc", lambda: today)
+    monkeypatch.setattr(
+        "hull_core.model_selection.sources._get_bytes",
+        lambda url, **_kw: _fixture("jevals_home.html"),
+    )
+    monkeypatch.setattr(
+        "hull_core.model_selection.sources._get_json",
+        lambda url, **_kw: _json_fixture("jevals_board.json"),
+    )
+    src = JevalsSource()
+    records = src.fetch()
+    assert len(records) == 7
+    status: dict = {}
+    assert ms._fetch_source(src, None, False, status)
+    if expect_degraded:
+        assert src.degraded_reason and "91 days" in src.degraded_reason
+        assert status["jevals"]["status"] == "degraded"
+    else:
+        assert src.degraded_reason is None
+        assert status["jevals"]["status"] == "ok"
 
 
 def test_jevals_unresolvable_release_fails_open(monkeypatch):

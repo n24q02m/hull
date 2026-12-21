@@ -224,9 +224,10 @@ jobs:
         with:
           enable-cache: false
       - name: Set up Socket Firewall
-        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
         with:
           mode: firewall
+          shims: false
       - run: sfw uv build
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
@@ -291,9 +292,10 @@ jobs:
           fi
 
       - name: Set up Socket Firewall
-        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
         with:
           mode: firewall
+          shims: false
 
       - run: sfw bun install --frozen-lockfile
 
@@ -431,9 +433,10 @@ jobs:
         with:
           enable-cache: false
       - name: Set up Socket Firewall
-        uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
         with:
           mode: firewall
+          shims: false
       - run: sfw uv build
 
       - name: Publish final hull-core to PyPI

@@ -154,6 +154,9 @@ exclude-dependencies = ["unclecode-litellm"]
 exclude-newer = "7 days"
 # Exempt fastmcp and filelock from the 7-day hold so security fixes resolve immediately.
 exclude-newer-package = { fastmcp = false, fastmcp-slim = false, fastmcp-tasks = false, filelock = false }
+# Pin transitive orjson below 3.12.0 to mitigate GHSA-gxwc-9pfr-x84p / CVE-2026-111186
+# (heap buffer overflow in orjson.dumps(), unpatched in 3.12.0-3.13.0). Remove once upstream patches.
+constraint-dependencies = ["orjson<3.12.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = [

@@ -1355,14 +1355,54 @@ class MtebRerankingSource(_MtebFamilySource):
 # slugified display name otherwise.
 
 
+_VALS_METRIC_RE = re.compile(r"^\$?\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMbB]?)$")
+
+
+def _parse_vals_metric(cell: str, *, require_dollar: bool = False) -> float | None:
+    """Parse a single Vals.ai telemetry cell (``$19.70``, ``16.75m``, ``65.37k``).
+
+    Rejects rate-pair cells like ``$4 / $20`` and placeholder dashes ``-``.
+    """
+    text = cell.strip().replace(",", "")
+    if not text or text == "-" or "/" in text:
+        return None
+    if require_dollar and "$" not in text:
+        return None
+    m = _VALS_METRIC_RE.match(text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "k":
+        val *= 1e3
+    elif unit == "m":
+        val *= 1e6
+    elif unit == "b":
+        val *= 1e9
+    return val
+
+
 def _parse_vals_table(html: str) -> dict[str, SourceRecord]:
-    """vals.ai accessibility table: rank, model link (/models/<slug>), [scaffold], accuracy%.
+    """vals.ai accessibility table: rank, model link (/models/<slug>), [scaffold], accuracy%,
+    plus optional real task-cost telemetry (``Cost / Test``, ``Tokens / Test``).
 
     Explicitly prefers cells containing ``%`` so the leading ``Rank`` integer
     column (``<td>1</td>``) is never mistaken for an accuracy score. When a
     model appears on multiple rows (e.g. different agent harnesses on
-    ``terminal-bench-4-1`` or ``swebench``), keeps the highest accuracy.
+    ``terminal-bench-4-1`` or ``swebench``), keeps the highest accuracy and
+    its matching task-cost telemetry.
     """
+    cost_col_idx: int | None = None
+    tokens_col_idx: int | None = None
+    thead_m = re.search(r"<thead[^>]*>(.*?)</thead>", html, re.S | re.I)
+    if thead_m:
+        headers = [_strip_tags(c).lower() for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", thead_m.group(1), re.S)]
+        for i, h in enumerate(headers):
+            if "cost / test" in h:
+                cost_col_idx = i
+            elif "tokens / test" in h:
+                tokens_col_idx = i
+
     records: dict[str, SourceRecord] = {}
     for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
         m = re.search(r'<a[^>]+href="/models/([^"]+)"[^>]*>(.*?)</a>', tr, re.S)
@@ -1370,6 +1410,7 @@ def _parse_vals_table(html: str) -> dict[str, SourceRecord]:
             continue
         slug, name = m.group(1), _strip_tags(m.group(2))
         cells = [_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+        all_cells = [_strip_tags(c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, re.S)]
         score = None
         for cell in cells:
             if "%" in cell:
@@ -1388,9 +1429,32 @@ def _parse_vals_table(html: str) -> dict[str, SourceRecord]:
                     break
         if score is None or not slug:
             continue
+        raw: dict[str, Any] = {}
+        if cost_col_idx is not None and cost_col_idx < len(all_cells):
+            cost_val = _parse_vals_metric(all_cells[cost_col_idx], require_dollar=True)
+            if cost_val is not None and cost_val > 0:
+                raw["cost_per_test_usd"] = cost_val
+        if tokens_col_idx is not None and tokens_col_idx < len(all_cells):
+            tok_val = _parse_vals_metric(all_cells[tokens_col_idx])
+            if tok_val is not None and tok_val > 0:
+                raw["tokens_per_test"] = tok_val
         prev = records.get(slug)
         if prev is None or (prev.score is not None and score > prev.score):
-            records[slug] = SourceRecord(key=slug, name=name, score=score)
+            records[slug] = SourceRecord(key=slug, name=name, score=score, raw=raw)
+    tok_vals = [
+        float(r.raw["tokens_per_test"])
+        for r in records.values()
+        if isinstance(r.raw.get("tokens_per_test"), (int, float))
+    ]
+    if len(tok_vals) >= 5:
+        sorted_toks = sorted(tok_vals)
+        mid = len(sorted_toks) // 2
+        board_med_tok = (
+            sorted_toks[mid] if len(sorted_toks) % 2 == 1 else (sorted_toks[mid - 1] + sorted_toks[mid]) / 2.0
+        )
+        for rec in records.values():
+            if "tokens_per_test" in rec.raw:
+                rec.raw["board_median_tokens_per_test"] = board_med_tok
     return records
 
 

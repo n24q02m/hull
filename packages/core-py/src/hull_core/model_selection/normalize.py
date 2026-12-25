@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import statistics
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -48,6 +49,11 @@ class ModelCandidate:
     quality_ci: float | None = None
     cost_1m_blended: float | None = None  # USD / 1M tokens per task token_mix; None = unknown cost
     effective_cash_cost_1m: float | None = None  # credit-weighted out-of-pocket USD / 1M tokens
+    task_cost_multiplier: float = 1.0  # measured verbosity/reasoning token multiplier vs pool median
+    task_cost_source: str | None = None  # provenance: "measured:<boards>", "prior:reasoning", or None
+    task_cost_1m: float | None = None  # pre-credit task cost = cost_1m_blended * task_cost_multiplier
+    effective_task_cost_1m: float | None = None  # post-credit task cost = effective_cash_cost_1m * task_cost_multiplier
+    board_telemetry: dict[str, dict[str, float]] = field(default_factory=dict)  # per-board tokens/cost telemetry
     context: int = 0
     modalities: tuple[str, ...] = ()
     supported_parameters: tuple[str, ...] = ()
@@ -428,6 +434,14 @@ def join_sources(
                     cand.score_cis[source_name] = rec.score_ci
                 if rec.board_version:
                     cand.board_versions[source_name] = rec.board_version
+                if isinstance(rec.raw, dict):
+                    tel: dict[str, float] = {}
+                    for tkey in ("tokens_per_test", "cost_per_test_usd", "board_median_tokens_per_test"):
+                        tval = rec.raw.get(tkey)
+                        if isinstance(tval, (int, float)) and tval > 0:
+                            tel[tkey] = float(tval)
+                    if tel:
+                        cand.board_telemetry[source_name] = tel
         if status_out is not None:
             # Self-monitoring: ``row_count=214 matched_count=0`` exposes a broken
             # join instead of silently falling back to catalog-embedded scores.
@@ -779,6 +793,139 @@ def effective_cash_cost_1m(
     return cand.cost_1m_blended * multiplier
 
 
+_TASK_COST_MIN_MODELS = 5
+_TASK_COST_CLAMP_LOW = 0.15
+_TASK_COST_CLAMP_HIGH = 5.0
+_REASONING_PRIOR_MULTIPLIER = 1.25
+
+
+def _has_reasoning_pricing_prior(cand: ModelCandidate) -> bool:
+    pricing = cand.raw.get("pricing")
+    if not isinstance(pricing, Mapping):
+        return False
+    raw = pricing.get("internal_reasoning")
+    if raw is None:
+        return False
+    try:
+        return float(raw) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def compute_task_costs(candidates: list[ModelCandidate], task: TaskProfile) -> None:
+    """Compute ``task_cost_multiplier``, ``task_cost_1m``, and ``effective_task_cost_1m`` IN-PLACE.
+
+    Models differ by >10x in real spend per completed task due to reasoning/thinking
+    token burn and output verbosity (measured in Vals.ai ``Cost / Test`` and
+    ``Tokens / Test``).
+
+    - Non-LM profiles (``embedding``, ``rerank``, ``decision`` with empty
+      ``aggregate_sources``) keep ``task_cost_multiplier = 1.0``.
+    - LM profiles evaluate each board with ``>= 5`` measured models (computed
+      across the full pre-constraint board pool to prevent subset distortion):
+      1. **Preferred**: implied spend-weighted volume ``cost_per_test_usd / cost_1m_blended``
+         when ``>= 5`` models on the board have both positive USD benchmark cost
+         and positive API blended rate (captures weighted output/reasoning spend).
+      2. **Fallback**: raw ``tokens_per_test`` normalized against the full-board
+         median ``board_median_tokens_per_test`` (or joined pool median if absent).
+    - Per-board ratios combine via weighted geometric mean (``2.0x`` for
+      specialized boards, ``1.0x`` for general boards), clamped to ``[0.15, 5.0]``.
+    - Unmeasured LM models with explicit OpenRouter ``pricing.internal_reasoning``
+      receive a conservative ``1.25x`` prior (``task_cost_source="prior:reasoning"``).
+    - Exposes BOTH ``task_cost_1m`` (pre-credit = ``cost_1m_blended * multiplier``)
+      AND ``effective_task_cost_1m`` (post-credit = ``effective_cash_cost_1m * multiplier``);
+      unpriced models (``cost_1m_blended is None``) stay ``None`` on both fields.
+    """
+    is_lm = bool(task.aggregate_sources)
+    spec_set = set(task.specialized_sources)
+
+    cost_vols: dict[str, dict[int, float]] = {}
+    tok_vols: dict[str, dict[int, float]] = {}
+    full_board_tok_medians: dict[str, float] = {}
+    if is_lm:
+        for cand in candidates:
+            for board, tel in cand.board_telemetry.items():
+                cost_test = tel.get("cost_per_test_usd")
+                if (
+                    cost_test is not None
+                    and cost_test > 0
+                    and cand.cost_1m_blended is not None
+                    and cand.cost_1m_blended > 0
+                ):
+                    cost_vols.setdefault(board, {})[id(cand)] = cost_test / cand.cost_1m_blended
+                tok = tel.get("tokens_per_test")
+                if tok is not None and tok > 0:
+                    tok_vols.setdefault(board, {})[id(cand)] = tok
+                bmed = tel.get("board_median_tokens_per_test")
+                if bmed is not None and bmed > 0:
+                    full_board_tok_medians[board] = bmed
+
+    # Per-board canonical volume + median (never mixing units within a board).
+    board_vols: dict[str, dict[int, float]] = {}
+    board_medians: dict[str, float] = {}
+    all_boards = set(cost_vols) | set(tok_vols)
+    for board in all_boards:
+        c_map = cost_vols.get(board) or {}
+        if len(c_map) >= _TASK_COST_MIN_MODELS:
+            board_vols[board] = c_map
+            board_medians[board] = statistics.median(c_map.values())
+            continue
+        t_map = tok_vols.get(board) or {}
+        if board in full_board_tok_medians and t_map:
+            board_vols[board] = t_map
+            board_medians[board] = full_board_tok_medians[board]
+        elif len(t_map) >= _TASK_COST_MIN_MODELS:
+            board_vols[board] = t_map
+            board_medians[board] = statistics.median(t_map.values())
+
+    for cand in candidates:
+        list_cost = cand.cost_1m_blended
+        base_cash = cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else list_cost
+        if not is_lm:
+            cand.task_cost_multiplier = 1.0
+            cand.task_cost_source = None
+            cand.task_cost_1m = list_cost
+            cand.effective_task_cost_1m = base_cash
+            continue
+
+        log_sum = 0.0
+        w_sum = 0.0
+        used_boards: list[str] = []
+        for board, med in board_medians.items():
+            vol = board_vols[board].get(id(cand))
+            use_med = med
+            if vol is None and board in tok_vols and id(cand) in tok_vols[board]:
+                # Zero-cost promo route (e.g. $0 Neon promo sibling): cannot divide by
+                # cost_1m_blended == 0, so fall back cleanly to its measured token ratio.
+                tok_med = full_board_tok_medians.get(board)
+                if tok_med is None and len(tok_vols[board]) >= _TASK_COST_MIN_MODELS:
+                    tok_med = statistics.median(tok_vols[board].values())
+                if tok_med and tok_med > 0:
+                    vol = tok_vols[board][id(cand)]
+                    use_med = tok_med
+            if vol is None or use_med <= 0:
+                continue
+            ratio = max(vol / use_med, 0.05)
+            w = 2.0 if board in spec_set else 1.0
+            log_sum += w * math.log(ratio)
+            w_sum += w
+            used_boards.append(board)
+
+        if w_sum > 0:
+            mult = min(max(math.exp(log_sum / w_sum), _TASK_COST_CLAMP_LOW), _TASK_COST_CLAMP_HIGH)
+            cand.task_cost_multiplier = round(mult, 4)
+            cand.task_cost_source = "measured:" + ",".join(sorted(used_boards))
+        elif _has_reasoning_pricing_prior(cand):
+            cand.task_cost_multiplier = _REASONING_PRIOR_MULTIPLIER
+            cand.task_cost_source = "prior:reasoning"
+        else:
+            cand.task_cost_multiplier = 1.0
+            cand.task_cost_source = None
+
+        cand.task_cost_1m = None if list_cost is None else list_cost * cand.task_cost_multiplier
+        cand.effective_task_cost_1m = None if base_cash is None else base_cash * cand.task_cost_multiplier
+
+
 def passes_constraints(cand: ModelCandidate, constraints: Constraints) -> bool:
     """Hard prefilter before pareto. ZDR fail-closed (unknown = drop); uptime
     only filters when data exists (before ``enrich_uptime`` nothing drops)."""
@@ -806,6 +953,9 @@ def passes_constraints(cand: ModelCandidate, constraints: Constraints) -> bool:
 
 
 def effective_cost(cand: ModelCandidate) -> float:
-    """Sort/compare helper: prefers ``effective_cash_cost_1m`` when set; ``None`` behaves as +inf."""
+    """Sort/compare helper: prefers ``effective_task_cost_1m`` -> ``effective_cash_cost_1m`` ->
+    ``cost_1m_blended``; ``None`` behaves as +inf."""
+    if cand.effective_task_cost_1m is not None:
+        return cand.effective_task_cost_1m
     cost = cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else cand.cost_1m_blended
     return cost if cost is not None else _COST_UNKNOWN

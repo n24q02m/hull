@@ -377,7 +377,7 @@ def candidates(
     free = [c for c in cands if c.cost_1m_blended == 0 and str(c.or_slug or "").endswith(":free")]
     unpriced_zero = 0
     for cand in cands:
-        if cand.cost_1m_blended == 0 and cand not in free and cand.provider != "local":
+        if cand.cost_1m_blended == 0 and cand not in free and cand.provider not in ("local", "neon"):
             cand.cost_1m_blended = None
             unpriced_zero += 1
     if free:

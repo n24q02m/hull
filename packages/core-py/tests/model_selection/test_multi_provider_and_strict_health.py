@@ -138,10 +138,16 @@ def test_neon_gateway_models_source_fetches_and_normalizes_aliases(monkeypatch: 
         "neon/llama-4-maverick",
         "neon/qwen3-embedding-0-6b",
     }
-    for neon_slug, canonical in NEON_MODEL_ALIASES.items():
+    for neon_slug in (
+        "qwen35-122b-a10b",
+        "glm-5-3-flash",
+        "deepseek-v4-1-flash-1214-fast",
+        "llama-4-maverick",
+        "qwen3-embedding-0-6b",
+    ):
         rec = recs[f"neon/{neon_slug}"]
         assert rec.raw["provider"] == "neon"
-        assert rec.raw["canonical_slug"] == canonical
+        assert rec.raw["canonical_slug"] == NEON_MODEL_ALIASES[neon_slug]
     assert float(recs["neon/qwen35-122b-a10b"].raw["pricing"]["prompt"]) == pytest.approx(0.4e-6)
     assert float(recs["neon/qwen35-122b-a10b"].raw["pricing"]["completion"]) == pytest.approx(1.2e-6)
     assert recs["neon/glm-5-3-flash"].raw["zdr_available"] is True
@@ -497,3 +503,119 @@ def test_publish_candidates_strict_health_fails_loud_and_passes_when_healthy(
     assert len(snap["tasks"]) == len(TASKS)
     assert snap["tasks"]["translation"]["candidates"][0]["provider"] == "openrouter"
     assert snap["tasks"]["translation"]["candidates"][0]["effective_cash_cost_1m"] == pytest.approx(1.0)
+
+
+def test_neon_bare_canonical_slug_override_and_endpoint_segments() -> None:
+    """Live Neon /v1/models sets bare canonical_slug (e.g. 'qwen35-122b-a10b');
+    NEON_MODEL_ALIASES must take precedence and endpoints must drive _or_segments."""
+    payload = {
+        "data": [
+            {
+                "id": "qwen35-122b-a10b",
+                "name": "Qwen 3.5 122B A10B",
+                "canonical_slug": "qwen35-122b-a10b",
+                "endpoints": ["/v1/chat/completions"],
+                "dialects": ["chat_completions"],
+                "pricing": {"prompt": "0.00000022", "completion": "0.0000022"},
+            },
+            {
+                "id": "bge-large-en",
+                "name": "BGE Large EN",
+                "canonical_slug": "bge-large-en",
+                "endpoints": ["/v1/embeddings"],
+                "features": {"embeddings": True},
+                "pricing": {"prompt": "0.0000001", "completion": "0"},
+            },
+            {
+                "id": "typesafeai-jev-1-14-0",
+                "name": "Jev 1.14",
+                "canonical_slug": "typesafeai-jev-1-14-0",
+                "endpoints": ["/typesafe/v1/systemone"],
+                "dialects": ["systemone"],
+                "pricing": {"prompt": "0.000000042", "completion": "0"},
+            },
+            {
+                "id": "deepseek-v4-1-flash-1214-fast",
+                "name": "DeepSeek V4.1 Flash Fast",
+                "canonical_slug": "deepseek-v4-1-flash-1214-fast",
+                "endpoints": ["/v1/chat/completions"],
+                "dialects": ["chat_completions"],
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+        ]
+    }
+    src = NeonGatewayModelsSource(base_url="https://neon.example/v1", api_key="test-key")
+    with patch("hull_core.model_selection.sources._get_json", return_value=payload):
+        records = src.fetch()
+
+    assert records["neon/qwen35-122b-a10b"].raw["canonical_slug"] == "qwen/qwen3.5-122b-a10b"
+    assert records["neon/qwen35-122b-a10b"].raw["_or_segments"] == ["text"]
+    assert records["neon/bge-large-en"].raw["canonical_slug"] == "baai/bge-large-en-v1.5"
+    assert records["neon/bge-large-en"].raw["_or_segments"] == ["embeddings"]
+    assert records["neon/typesafeai-jev-1-14-0"].raw["canonical_slug"] == "typesafe/jev-1.14"
+    assert records["neon/typesafeai-jev-1-14-0"].raw["_or_segments"] == ["decisions"]
+    assert records["neon/deepseek-v4-1-flash-1214-fast"].raw["canonical_slug"] == "deepseek/deepseek-v4.1-flash-1214"
+
+
+def test_join_sources_scores_both_openrouter_and_unaliased_neon_plus_zero_promo() -> None:
+    """Secondary providers receive board scores even when OpenRouter also matches,
+    and $0 promo Neon chat models stay priced instead of being wiped to None."""
+    or_rec = SourceRecord(
+        key="deepseek/deepseek-v4.1-flash-1214",
+        name="DeepSeek V4.1 Flash 1214",
+        raw={
+            "id": "deepseek/deepseek-v4.1-flash-1214",
+            "provider": "openrouter",
+            "canonical_slug": "deepseek/deepseek-v4.1-flash-20261214",
+            "context_length": 131072,
+            "architecture": {"modality": "text->text"},
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000003"},
+            "supported_parameters": ["tools", "structured_outputs"],
+            "_or_segments": ["text"],
+        },
+    )
+    neon_rec = SourceRecord(
+        key="neon/deepseek-v4-1-flash-1214-fast",
+        name="DeepSeek V4.1 Flash 1214",
+        raw={
+            "id": "neon/deepseek-v4-1-flash-1214-fast",
+            "provider": "neon",
+            "canonical_slug": "deepseek/deepseek-v4.1-flash-1214",
+            "context_length": 131072,
+            "architecture": {"modality": "text->text"},
+            "pricing": {"prompt": "0", "completion": "0"},
+            "supported_parameters": ["tools", "structured_outputs"],
+            "_or_segments": ["text"],
+            "zdr_available": False,
+        },
+    )
+
+    class _StaticSource:
+        ttl_seconds = 60
+
+        def __init__(self, name: str, rows: dict[str, SourceRecord]) -> None:
+            self.name = name
+            self._rows = rows
+
+        def fetch(self) -> dict[str, SourceRecord]:
+            return dict(self._rows)
+
+    board_row = SourceRecord(key="deepseek-v4-1-flash-1214", name="DeepSeek V4.1 Flash 1214", score=88.0)
+    sources = {
+        "openrouter_models": _StaticSource("openrouter_models", {or_rec.key: or_rec}),
+        "neon_gateway_models": _StaticSource("neon_gateway_models", {neon_rec.key: neon_rec}),
+        "benchlm": _StaticSource("benchlm", {board_row.key: board_row}),
+        "livebench_v2": _StaticSource("livebench_v2", {board_row.key: board_row}),
+    }
+    ranked = candidates(
+        "translation",
+        sources=sources,
+        provider_credits={"neon": {"credit_usd": 250.0, "min_reserve_usd": 10.0}},
+    )
+    by_slug = {c.or_slug: c for c in ranked}
+    assert "deepseek/deepseek-v4.1-flash-1214" in by_slug
+    assert "neon/deepseek-v4-1-flash-1214-fast" in by_slug
+    neon_cand = by_slug["neon/deepseek-v4-1-flash-1214-fast"]
+    assert neon_cand.cost_1m_blended == pytest.approx(0.0)
+    assert neon_cand.effective_cash_cost_1m == pytest.approx(0.0)
+    assert neon_cand.pareto_rank == 0

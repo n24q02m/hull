@@ -405,10 +405,11 @@ def join_sources(
                             for sib in canonical_siblings.get(key, ()):
                                 if sib not in target_slugs and candidates[sib].provider != cand_obj.provider:
                                     target_slugs.append(sib)
-                elif sec_join_idx is not None:
+                if sec_join_idx is not None and not any(candidates[t].provider != "openrouter" for t in target_slugs):
                     sec_slug = _match_key(rec, sec_alias_index, sec_part_index, sec_join_idx)
                     if sec_slug is not None:
-                        target_slugs.append(sec_slug)
+                        if sec_slug not in target_slugs:
+                            target_slugs.append(sec_slug)
                         sec_cand = candidates[sec_slug]
                         if sec_cand.canonical_slug:
                             for sib in canonical_siblings.get(sec_cand.canonical_slug, ()):

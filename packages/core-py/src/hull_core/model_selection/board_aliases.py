@@ -140,11 +140,32 @@ UNMATCHED_REPORT_LIMIT = 40
 
 # Explicit Neon AI Gateway hyphenated model slug -> canonical OpenRouter-compatible
 # model slug mapping so leaderboard scores join onto Neon gateway routes without
-# losing precision to hyphen/dot differences.
+# losing precision to hyphen/dot differences or bare Neon canonical_slug fields.
 NEON_MODEL_ALIASES: dict[str, str] = {
-    "qwen35-122b-a10b": "qwen/qwen3.5-122b-a10b",
+    "amazon-ergo-1-0": "amazon/ergo-1.0",
+    "bge-large-en": "baai/bge-large-en-v1.5",
+    "deepseek-v4-1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-v4-1-flash-1017-fast": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-v4-1-flash-1214-fast": "deepseek/deepseek-v4.1-flash-1214",
+    "gemma-3-12b": "google/gemma-3-12b-it",
+    "glm-5-2": "z-ai/glm-5.2",
+    "glm-5-3": "z-ai/glm-5.3",
     "glm-5-3-flash": "z-ai/glm-5.3-flash",
-    "deepseek-v4-1-flash-1214-fast": "deepseek/deepseek-v4.1-flash",
+    "glm-5-4": "z-ai/glm-5.4",
+    "gpt-oss-120b": "openai/gpt-oss-120b",
+    "gpt-oss-20b": "openai/gpt-oss-20b",
+    "grok-4-6": "x-ai/grok-4.6",
+    "grok-4-7": "x-ai/grok-4.7",
+    "gte-large-en": "thenlper/gte-large",
+    "kimi-k3": "moonshotai/kimi-k3",
+    "kimi-k3-1-pro": "moonshotai/kimi-k3.1-pro",
+    "kimi-k3-1-pro-fast": "moonshotai/kimi-k3.1-pro",
     "llama-4-maverick": "meta-llama/llama-4-maverick",
+    "meta-llama-3-1-8b-instruct": "meta-llama/llama-3.1-8b-instruct",
+    "meta-llama-3-3-70b-instruct": "meta-llama/llama-3.3-70b-instruct",
     "qwen3-embedding-0-6b": "qwen/qwen3-embedding-0.6b",
+    "qwen3-next-80b-a3b-instruct": "qwen/qwen3-next-80b-a3b-instruct",
+    "qwen35-122b-a10b": "qwen/qwen3.5-122b-a10b",
+    "typesafeai-jev-1-14-0": "typesafe/jev-1.14",
+    "typesafeai-jev-1-16-0": "typesafe/jev-1.16",
 }

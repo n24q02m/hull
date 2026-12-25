@@ -557,7 +557,7 @@ class NeonGatewayModelsSource(_BaseSource):
             bare_id = raw_id.removeprefix("neon/").removeprefix("neon:")
             neon_slug = f"neon/{bare_id}"
             canonical = (
-                row.get("canonical_slug") or NEON_MODEL_ALIASES.get(bare_id) or NEON_MODEL_ALIASES.get(slugify(bare_id))
+                NEON_MODEL_ALIASES.get(bare_id) or NEON_MODEL_ALIASES.get(slugify(bare_id)) or row.get("canonical_slug")
             )
             norm = dict(row)
             norm["id"] = neon_slug
@@ -567,10 +567,21 @@ class NeonGatewayModelsSource(_BaseSource):
                 norm["canonical_slug"] = canonical
             norm.setdefault("name", row.get("name") or bare_id)
             norm["context_length"] = int(row.get("context_length") or row.get("max_context_length") or 128_000)
-            is_embed = "embed" in bare_id.lower()
+            endpoints = [str(e) for e in (row.get("endpoints") or ())]
+            dialects = [str(d) for d in (row.get("dialects") or ())]
+            features = row.get("features") if isinstance(row.get("features"), dict) else {}
+            is_embed = bool(features.get("embeddings")) or "/v1/embeddings" in endpoints or "embed" in bare_id.lower()
+            is_decision_only = dialects == ["systemone"] or (
+                any("systemone" in e for e in endpoints) and "/v1/chat/completions" not in endpoints
+            )
             if "architecture" not in norm:
                 norm["architecture"] = {"modality": "text->embeddings" if is_embed else "text->text"}
-            norm.setdefault("_or_segments", ["embeddings"] if is_embed else ["text"])
+            if is_decision_only:
+                norm["_or_segments"] = ["decisions"]
+            elif is_embed:
+                norm["_or_segments"] = ["embeddings"]
+            else:
+                norm.setdefault("_or_segments", ["text"])
             norm.setdefault(
                 "supported_parameters", list(row.get("supported_parameters") or ["tools", "structured_outputs"])
             )

@@ -52,6 +52,7 @@ knowledge_core.model_selection); hull_core conventions: stdlib logging, no struc
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -59,6 +60,7 @@ from typing import Any, Literal
 from hull_core.model_selection.cache import FileCache
 from hull_core.model_selection.normalize import (
     ModelCandidate,
+    anchor_calibrate,
     blend_quality,
     blended_cost_1m,
     effective_cash_cost_1m,
@@ -256,9 +258,14 @@ def candidates(
     sources: Mapping[str, Source] | None = None,
     status_out: dict[str, dict[str, Any]] | None = None,
     provider_credits: Mapping[str, Mapping[str, Any]] | None = None,
+    include_local: bool = False,
 ) -> list[ModelCandidate]:
-    """Ranked candidate list for a task, rank-aggregated (board mean + price),
-    dominance-filtered, weak after.
+    """Ranked candidate list for a task, quality-prioritized rank aggregation
+    over anchor-calibrated ``cand.quality`` + price, dominance-filtered, weak after.
+
+    ``include_local`` defaults to ``False`` (cloud SaaS mode): local ONNX
+    models (``fastretrieval_local``) are excluded unless the caller explicitly
+    opts in with ``include_local=True`` (e.g. local MCP servers).
 
     ``sources`` overrides the registry (tests/plugins); defaults to
     ``SOURCE_REGISTRY``. Names in the TaskProfile resolve against the map;
@@ -294,7 +301,9 @@ def candidates(
     use_neon = neon_source is not None and (
         sources is not None or (isinstance(neon_source, NeonGatewayModelsSource) and neon_source.is_configured())
     )
-    use_local = local_source is not None and (sources is not None or profile.name in ("embedding", "rerank"))
+    use_local = (
+        include_local and local_source is not None and (sources is not None or profile.name in ("embedding", "rerank"))
+    )
 
     if or_source is None and not use_neon and not use_local:
         logger.warning("model_selection: missing openrouter_models backbone")
@@ -362,6 +371,7 @@ def candidates(
     cands = join_sources(or_records, source_records, task=profile, status_out=status_out)
     version_guard(cands)
     minmax_normalize(cands)
+    anchor_calibrate(cands)
     blend_quality(cands, profile)
     unmeasured = len(cands) - sum(1 for c in cands if c.scores)
     if unmeasured:
@@ -409,24 +419,18 @@ def candidates(
                 if id(cand) in pool_tokens:
                     cand.or_task_spend_share = pool_tokens[id(cand)] / total
 
-    # Rank-aggregation picker (2026-10-07 directive), coverage-neutral
-    # (2026-10-08 fix): board_rank orders by MEAN per-board normalized score
-    # (0-100, name-normalized join) so a model measured on fewer boards is
-    # not penalized for coverage; price_rank by blended cost. The pick
-    # optimizes BOTH dimensions: order by (board_rank + price_rank), then
-    # |board_rank - price_rank|, then board_rank. Dominance prefilter inside
-    # the strong pool FIRST: a model strictly beaten on both axes (mean
-    # quality and price) by another strong model is excluded from rank
-    # assignment — it can never take rank 0 (proven failure of the old
-    # sum-based points: translation rank-0 went to a dominated model with 3
-    # board rows over its dominating 2-board rival). Dominated models trail
-    # with pareto_rank=None. Models measured by <2 boards are not
-    # joined-ranking evidence (weak_evidence stays the honest label) and
-    # unpriced models cannot take a price rank — both trail with
-    # pareto_rank=None.
+    # Quality-prioritized rank-aggregation picker (2026-12-25 overhaul):
+    # - Single unified quality axis: ``cand.quality`` drives BOTH dominance
+    #   filtering AND ``board_rank`` (zero ``quality <= 0.0`` Pareto winners).
+    # - Quality floor gate (when >= 5 strong candidates exist): models more
+    #   than ``profile.quality_floor_delta`` below pool max quality trail off
+    #   the frontier so cheap mediocre/antique models never take top ranks.
+    # - Quality-weighted rank sum: ``quality_rank_weight * board_rank +
+    #   price_rank`` (default 2.0x quality priority), tie-broken by
+    #   ``rank_distance = |board_rank - price_rank|``, then ``board_rank``.
     def _strong(c: ModelCandidate) -> bool:
         cost = c.effective_cash_cost_1m if c.effective_cash_cost_1m is not None else c.cost_1m_blended
-        return len(c.scores) >= 2 and cost is not None
+        return not c.weak_evidence and len(c.evidence) >= 2 and cost is not None
 
     strong = [c for c in cands if _strong(c)]
     weak = [c for c in cands if not _strong(c)]
@@ -436,34 +440,58 @@ def candidates(
         assert cost is not None  # filtered into ``strong`` above
         return cost
 
-    def _mean_score(c: ModelCandidate) -> float:
-        return sum(c.scores.values()) / len(c.scores)
-
-    means = {id(c): _mean_score(c) for c in strong}
+    qualities = {id(c): c.quality for c in strong}
     costs = {id(c): _cost(c) for c in strong}
+
+    below_floor: set[int] = set()
+    if len(strong) >= 5:
+        q_max = max(qualities.values())
+        q_floor = max(40.0, q_max - profile.quality_floor_delta)
+        for c in strong:
+            if qualities[id(c)] < q_floor:
+                below_floor.add(id(c))
+        if len(below_floor) == len(strong):
+            below_floor.clear()
+
+    eligible = [c for c in strong if id(c) not in below_floor]
     dominated: set[int] = set()
-    for c in strong:
-        m, cost = means[id(c)], costs[id(c)]
-        for other in strong:
+    for c in eligible:
+        q, cost = qualities[id(c)], costs[id(c)]
+        for other in eligible:
             if other is c:
                 continue
-            om, ocost = means[id(other)], costs[id(other)]
-            if om >= m and ocost <= cost and (om > m or ocost < cost):
+            oq, ocost = qualities[id(other)], costs[id(other)]
+            if oq >= q and ocost <= cost and (oq > q or ocost < cost):
                 dominated.add(id(c))
                 break
-    ranked_pool = [c for c in strong if id(c) not in dominated]
-    trail = [c for c in strong if id(c) in dominated]
+    ranked_pool = [c for c in eligible if id(c) not in dominated]
+    trail = [c for c in strong if id(c) in dominated or id(c) in below_floor]
 
-    board_order = sorted(ranked_pool, key=lambda c: (-means[id(c)], c.or_slug or ""))
-    price_order = sorted(ranked_pool, key=lambda c: (costs[id(c)], -c.quality))
+    board_order = sorted(ranked_pool, key=lambda c: (-qualities[id(c)], c.or_slug or ""))
+    price_order = sorted(ranked_pool, key=lambda c: (costs[id(c)], -qualities[id(c)]))
     board_rank = {id(c): i + 1 for i, c in enumerate(board_order)}
     price_rank = {id(c): i + 1 for i, c in enumerate(price_order)}
+
+    # Continuous quality-prioritized log-cost utility on the non-dominated frontier:
+    # avoids the Pareto-frontier rank-sum trap (where price_rank == K+1-board_rank
+    # causes linear rank sums to ignore price or degenerate to median) while keeping
+    # quality strongly dominant (w_q = 0.80..0.85) and rewarding genuine 3x-100x
+    # cost/credit advantages via a 1.5-decade (~31x) log-cost floor span.
+    log_eps = 0.01
+    log_costs = {id(c): math.log10(max(costs[id(c)], 0.0) + log_eps) for c in ranked_pool}
+    log_min = min(log_costs.values()) if log_costs else 0.0
+    log_max = max(log_costs.values()) if log_costs else 0.0
+    log_span = max(log_max - log_min, 1.5)
+    w_q = profile.quality_utility_weight
     keyed = []
     for cand in ranked_pool:
         cand.rank_distance = abs(board_rank[id(cand)] - price_rank[id(cand)])
+        q_norm = qualities[id(cand)] / 100.0
+        cost_save = (log_max - log_costs[id(cand)]) / log_span
+        utility = w_q * q_norm + (1.0 - w_q) * cost_save
         keyed.append(
             (
-                board_rank[id(cand)] + price_rank[id(cand)],
+                -utility,
                 cand.rank_distance,
                 board_rank[id(cand)],
                 cand,
@@ -473,7 +501,7 @@ def candidates(
     ranked = [t[3] for t in keyed]
     for i, cand in enumerate(ranked):
         cand.pareto_rank = i
-    trail.sort(key=lambda c: (-means[id(c)], c.or_slug or ""))
+    trail.sort(key=lambda c: (-qualities[id(c)], c.or_slug or ""))
     weak.sort(key=lambda c: -c.quality)
     cands = ranked + trail + weak
     return cands
@@ -487,10 +515,18 @@ def pick(
     cache: FileCache | None = None,
     sources: Mapping[str, Source] | None = None,
     provider_credits: Mapping[str, Mapping[str, Any]] | None = None,
+    include_local: bool = False,
 ) -> ModelCandidate | None:
     """Pick one model per strategy; ``None`` when no candidate survives."""
     return _pick(
-        candidates(task, refresh=refresh, cache=cache, sources=sources, provider_credits=provider_credits),
+        candidates(
+            task,
+            refresh=refresh,
+            cache=cache,
+            sources=sources,
+            provider_credits=provider_credits,
+            include_local=include_local,
+        ),
         strategy,
     )
 

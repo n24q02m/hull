@@ -25,14 +25,14 @@ as before.
 
 from __future__ import annotations
 
-BOARD_ALIASES_VERSION = "2026-11-26"
+BOARD_ALIASES_VERSION = "2026-12-25"
 
 BOARD_ALIASES: dict[str, dict[str, str]] = {
     # AgentSet embeddings leaderboard (Elo, 18 models; results/benchmarks.json).
-    # Mapped: 7 of 18 rows are OR-servable today.
+    # Mapped: 7 of 18 rows are OR-servable today (Voyage AI moved under mongodb/).
     "agentset_elo": {
         "gemini-embedding-2": "google/gemini-embedding-2",
-        "voyage-4": "voyageai/voyage-4",
+        "voyage-4": "mongodb/voyage-4",
         "openai-text-embedding-3-large": "openai/text-embedding-3-large",
         "openai-text-embedding-3-small": "openai/text-embedding-3-small",
         "qwen3-embedding-8b-deepinfra": "qwen/qwen3-embedding-8b",
@@ -46,16 +46,18 @@ BOARD_ALIASES: dict[str, dict[str, str]] = {
         "cohere-rerank-4-pro": "cohere/rerank-4-pro",
         "cohere-rerank-4-fast": "cohere/rerank-4-fast",
         "cohere-rerank-3-5": "cohere/rerank-v3.5",
-        "voyage-ai-rerank-2-5": "voyageai/rerank-2.5",
-        "voyage-ai-rerank-2-5-lite": "voyageai/rerank-2.5-lite",
+        "voyage-ai-rerank-2-5": "mongodb/rerank-2.5",
+        "voyage-ai-rerank-2-5-lite": "mongodb/rerank-2.5-lite",
         "qwen3-reranker-8b": "qwen/qwen3-reranker-8b",
     },
-    # 11/2026 boards: join via uniqueness-gated ladder (explicit overrides
+    # 12/2026 boards: join via uniqueness-gated ladder (explicit overrides
     # added here whenever display names cannot disambiguate).
     "aa_decision_index_v2_1": {},
     "s1mb": {},
     "system_one_bench": {},
     "rteb_holdout": {},
+    "rteb_health_v1": {},
+    "beir": {},
     "mteb_v2": {},
     "vidore_v3": {},
     "mteb_v2_crossencoder": {},
@@ -67,6 +69,21 @@ BOARD_ALIASES: dict[str, dict[str, str]] = {
     "openvlm": {},
     "livebench_v2_agentic": {},
     "scale_agentic": {},
+    "arena_non_english": {},
+    "arena_creative_writing": {},
+    "arena_if": {},
+    "arena_healthcare": {},
+    "arena_factuality": {},
+    "arena_vision": {},
+    "arena_vision_ocr": {},
+    "arena_document": {},
+    "vals_index": {},
+    "vals_medcode": {},
+    "vals_multimodal_index": {},
+    "vals_terminal_bench": {},
+    "vals_swebench": {},
+    "mmmu_pro": {},
+    "ifbench": {},
     # WMT25 General MT preliminary ranking (arXiv 2508.14909v2, mean AutoRank
     # across 31 language pairs). Only systems verifiably present on today's OR
     # text catalog are mapped; anonymous baselines (ONLINE-*), team systems

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from hull_core.llm.transport import (
     CF_AI_GATEWAY_HOST,
+    NEON_SYSTEMONE_PATH,
     OPENROUTER_API_BASE,
     SYSTEMONE_PATH,
     AsyncCompletionStream,
@@ -39,6 +40,7 @@ from hull_core.llm.transport import (
 
 __all__ = [
     "CF_AI_GATEWAY_HOST",
+    "NEON_SYSTEMONE_PATH",
     "OPENROUTER_API_BASE",
     "SYSTEMONE_PATH",
     "AsyncCompletionStream",

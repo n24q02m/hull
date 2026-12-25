@@ -745,3 +745,78 @@ def test_candidates_per_profile_runs_and_enforces_zdr(profile_name):
         assert "org/no-zdr" not in slugs
     else:
         assert "org/no-zdr" in slugs
+
+
+def test_arena_effort_stripping_scale_calibration_mteb_backend_and_vals_multiharness():
+    from hull_core.model_selection.sources import (
+        MtebBackendBenchmarkSource,
+        _calibrate_scale_subboards,
+        _parse_vals_table,
+    )
+
+    # ArenaSource strips effort suffixes (Max/High/xHigh/Medium) and keeps highest rating per base model
+    rows = [
+        {
+            "category": "ocr",
+            "model_name": "GPT-6.3 Astra (Max)",
+            "rating": 1380.0,
+            "leaderboard_publish_date": "2026-12-23",
+        },
+        {
+            "category": "ocr",
+            "model_name": "GPT-6.3 Astra (Medium)",
+            "rating": 1340.0,
+            "leaderboard_publish_date": "2026-12-23",
+        },
+        {
+            "category": "overall",
+            "model_name": "Other Model",
+            "rating": 1200.0,
+            "leaderboard_publish_date": "2026-12-23",
+        },
+    ]
+    with (
+        patch("hull_core.model_selection.sources._get_bytes", return_value=b"pq"),
+        patch("hull_core.model_selection.sources._read_parquet_rows", return_value=rows),
+    ):
+        recs = ArenaSource("arena_vision_ocr", subset="vision_style_control", category="ocr").fetch()
+    assert list(recs) == ["gpt-6-3-astra"]
+    assert recs["gpt-6-3-astra"].score == pytest.approx(1380.0)
+
+    # _calibrate_scale_subboards: hard subboard (rli max=52.9) aligns cleanly with easy subboard (mcp_atlas max=90.7)
+    cal = _calibrate_scale_subboards(
+        {
+            "mcp_atlas": {"a": 90.0, "b": 80.0, "c": 60.0, "d": 40.0},
+            "rli": {"a": 52.0, "b": 40.0, "c": 20.0, "opus": 53.0},
+            "solo": {"x": 77.0},
+            "flat": {"y1": 50.0, "y2": 50.0},
+        }
+    )
+    assert cal["rli"]["opus"] > 90.0  # #1 on hard rli is NOT punished to 53!
+    assert cal["solo"]["x"] == pytest.approx(77.0)
+    assert cal["flat"]["y1"] == pytest.approx(100.0)
+
+    # MtebBackendBenchmarkSource parses standard MTEB rows & flat JSON fallback
+    src = MtebBackendBenchmarkSource("beir", "https://example.test/beir")
+    with patch(
+        "hull_core.model_selection.sources._get_json",
+        return_value={"rows": [{"model": {"name": "qwen/qwen3-embedding-8b"}, "meanTask": 0.72}]},
+    ):
+        assert src.fetch()["qwen-qwen3-embedding-8b"].score == pytest.approx(0.72)
+    with patch(
+        "hull_core.model_selection.sources._get_json",
+        return_value={"data": [{"model": "qwen/qwen3-embedding-8b", "ndcg_at_10": 0.71}]},
+    ):
+        assert src.fetch()["qwen-qwen3-embedding-8b"].score == pytest.approx(0.71)
+
+    # _parse_vals_table: multi-harness rows keep max % accuracy and never confuse Rank for score
+    html = (
+        "<table><tbody>"
+        '<tr><td>1</td><th><a href="/models/m_a">Model A</a></th><td>Harness 1</td><td>71.72%</td><td>$8</td></tr>'
+        '<tr><td>5</td><th><a href="/models/m_a">Model A</a></th><td>Harness 2</td><td>65.00%</td><td>$8</td></tr>'
+        '<tr><td>2</td><th><a href="/models/m_b">Model B</a></th><td>68.5</td><td>$4</td></tr>'
+        "</tbody></table>"
+    )
+    parsed = _parse_vals_table(html)
+    assert parsed["m_a"].score == pytest.approx(71.72)
+    assert parsed["m_b"].score == pytest.approx(68.5)

@@ -137,7 +137,7 @@ def _part_index(or_records: dict[str, SourceRecord]) -> dict[str, list[str]]:
 # variant stays unmatched instead of guessing.
 
 _ROUTE_MARKERS = frozenset({"non-thinking", "thinking", "preview", "exp", "beta", "latest", "instruct", "it", "chat"})
-_QUANT_TAILS = frozenset({"gguf", "f16", "fp8", "awq", "gptq", "exl2"})
+_QUANT_TAILS = frozenset({"gguf", "f16", "fp16", "bf16", "fp8", "int8", "int4", "nvfp4", "awq", "gptq", "exl2"})
 _DATE_TAIL = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 _SHORT_DATE_TAIL = re.compile(r"-\d{4}$")
 _VERSION_ZERO_TAIL = re.compile(r"-v(\d+)-0$")
@@ -497,19 +497,136 @@ def minmax_normalize(candidates: list[ModelCandidate]) -> None:
             cand.scores[source] = 100.0 if hi == lo else (cand.scores[source] - lo) / (hi - lo) * 100.0
 
 
+_PREFERRED_ANCHORS: tuple[str, ...] = (
+    "epoch_eci",
+    "arena",
+    "mteb_v2",
+    "jev_decision_index",
+    "system_one_bench",
+)
+_ANCHOR_MIN_MODELS = 10
+_ANCHOR_MIN_OVERLAP = 5
+_ANCHOR_MIN_CORR = 0.2
+_AGG_BOARD_WEIGHTS: dict[str, float] = {"benchlm": 0.5}
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float:
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
+    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+    if dx <= 1e-9 or dy <= 1e-9:
+        return 0.0
+    return num / (dx * dy)
+
+
+def anchor_calibrate(candidates: list[ModelCandidate]) -> None:
+    """Align per-board 0-100 scores onto a common anchor distribution IN-PLACE.
+
+    Eliminates Simpson's paradox across mixed-difficulty pools: narrow elite
+    boards (e.g. ``livebench_v2``, ``healthbench``) no longer penalize late-2026
+    frontier models to 0.0, while wide legacy-heavy boards (e.g. ``arena``) are
+    compressed onto the continuous capability anchor (``epoch_eci`` for LLMs,
+    ``mteb_v2`` for embeddings, ``jev_decision_index`` for decisions).
+
+    Small pools (no board with >= 10 scored models) are untouched so small
+    specialized boards and synthetic unit tests keep exact min-max scores.
+    """
+    board_counts: dict[str, int] = {}
+    for cand in candidates:
+        for src in cand.scores:
+            board_counts[src] = board_counts.get(src, 0) + 1
+    if len(board_counts) < 2:
+        return
+
+    anchor_name: str | None = None
+    for preferred in _PREFERRED_ANCHORS:
+        if board_counts.get(preferred, 0) >= _ANCHOR_MIN_MODELS:
+            anchor_name = preferred
+            break
+    if anchor_name is None:
+        broadest = max(board_counts, key=lambda b: board_counts[b])
+        if board_counts[broadest] < _ANCHOR_MIN_MODELS:
+            return
+        anchor_name = broadest
+
+    anchor_map: dict[int, float] = {id(c): c.scores[anchor_name] for c in candidates if anchor_name in c.scores}
+    calibrated_boards: set[str] = {anchor_name}
+    remaining = sorted(b for b in board_counts if b != anchor_name)
+
+    # Up to 2 passes: pass 1 aligns direct-overlap boards (e.g. arena, livebench_v2,
+    # scale_seal, vals_*); pass 2 aligns specialized boards that overlap with
+    # newly calibrated boards (e.g. arena -> specialized slices).
+    for _pass in range(2):
+        progressed = False
+        next_remaining: list[str] = []
+        for board in remaining:
+            overlap = [c for c in candidates if board in c.scores and id(c) in anchor_map]
+            if len(overlap) < _ANCHOR_MIN_OVERLAP:
+                next_remaining.append(board)
+                continue
+            b_vals = [c.scores[board] for c in overlap]
+            a_vals = [anchor_map[id(c)] for c in overlap]
+            corr = _pearson(b_vals, a_vals)
+            mu_b = sum(b_vals) / len(b_vals)
+            mu_a = sum(a_vals) / len(a_vals)
+            sd_b = math.sqrt(sum((v - mu_b) ** 2 for v in b_vals) / len(b_vals))
+            sd_a = math.sqrt(sum((v - mu_a) ** 2 for v in a_vals) / len(a_vals))
+            if corr >= _ANCHOR_MIN_CORR and sd_b > 1e-6 and sd_a > 1e-6:
+                scale = corr * (sd_a / sd_b)
+                for cand in candidates:
+                    if board not in cand.scores:
+                        continue
+                    aligned = mu_a + scale * (cand.scores[board] - mu_b)
+                    cand.scores[board] = min(max(aligned, 0.0), 100.0)
+                for cand in candidates:
+                    if board in cand.scores and id(cand) not in anchor_map:
+                        anchor_map[id(cand)] = cand.scores[board]
+                calibrated_boards.add(board)
+                progressed = True
+            else:
+                next_remaining.append(board)
+        remaining = next_remaining
+        if not progressed or not remaining:
+            break
+
+
+def _weighted_mean(score_items: list[tuple[str, float]], weights: Mapping[str, float] | None = None) -> float:
+    if not score_items:
+        return 0.0
+    if not weights:
+        return sum(v for _, v in score_items) / len(score_items)
+    total_w = 0.0
+    total_v = 0.0
+    for src, val in score_items:
+        w = weights.get(src, 1.0)
+        total_w += w
+        total_v += w * val
+    return total_v / total_w if total_w > 0 else 0.0
+
+
 def blend_quality(candidates: list[ModelCandidate], task: TaskProfile) -> None:
     """Compute candidate quality from specialized and/or general boards.
 
-    When ``task.two_tier`` is True and ``aggregate_sources`` is non-empty (``lm``
-    profiles): Tier 1 uses ``specialized_sources`` whenever specialized coverage
-    reaches ``task.specialized_coverage_threshold`` (falling back to
-    ``aggregate_sources`` only for models lacking specialized scores); when
-    coverage is below threshold, Tier 2 falls back cleanly to
-    ``aggregate_sources`` (``lm_general``) and NEVER uses ``or_usage``.
+    When ``task.two_tier`` is True and ``aggregate_sources`` is non-empty:
+    Tier 1 uses ``specialized_sources`` whenever specialized coverage reaches
+    ``task.specialized_coverage_threshold``; otherwise Tier 2 falls back to
+    ``aggregate_sources`` cleanly.
 
-    Otherwise (single-layer specialized tasks or explicit weighted profiles):
-    ``w_spec = task.quality_weight`` when specialized covers >= threshold, else
-    ``min(task.quality_weight, 0.5)``.
+    Otherwise (default coverage-gated shrinkage blend):
+    - Both specialized and general present: blends them using
+      ``w_eff = w_spec * n_spec / (n_spec + 1)`` when the task declares
+      multiple specialized boards (or ``w_spec`` for single-board tasks).
+    - General only: uses general mean (models new to specialized boards are
+      not dropped).
+    - Specialized only on a general-backed task: applies mild shrinkage toward
+      the pool midpoint when ``n_spec >= 2`` so unanchored niche models cannot
+      outrank broadly verified frontier models while still keeping an honest
+      non-zero quality score.
 
     Evidence semantics: fewer than TWO contributing boards is weak evidence.
     """
@@ -522,32 +639,47 @@ def blend_quality(candidates: list[ModelCandidate], task: TaskProfile) -> None:
     spec_passes = bool(spec) and bool(scored) and coverage >= threshold
     w_spec = task.quality_weight if spec_passes else min(task.quality_weight, 0.5)
     for cand in candidates:
-        spec_vals = [v for s, v in cand.scores.items() if s in spec]
-        agg_vals = [v for s, v in cand.scores.items() if s in agg]
+        spec_items = [(s, v) for s, v in cand.scores.items() if s in spec]
+        agg_items = [(s, v) for s, v in cand.scores.items() if s in agg]
+        spec_mean = _weighted_mean(spec_items) if spec_items else None
+        agg_mean = _weighted_mean(agg_items, _AGG_BOARD_WEIGHTS if len(agg_items) > 1 else None) if agg_items else None
         if task.two_tier and agg:
             if spec_passes:
-                if spec_vals:
-                    cand.quality = sum(spec_vals) / len(spec_vals)
-                elif agg_vals:
-                    cand.quality = sum(agg_vals) / len(agg_vals)
+                if spec_mean is not None:
+                    cand.quality = spec_mean
+                    active_boards = tuple(sorted(s for s, _ in spec_items))
+                elif agg_mean is not None:
+                    cand.quality = agg_mean
+                    active_boards = tuple(sorted(s for s, _ in agg_items))
                 else:
                     cand.quality = 0.0
+                    active_boards = ()
             else:
-                if agg_vals:
-                    cand.quality = sum(agg_vals) / len(agg_vals)
+                if agg_mean is not None:
+                    cand.quality = agg_mean
+                    active_boards = tuple(sorted(s for s, _ in agg_items))
                 else:
                     cand.quality = 0.0
-        elif spec_vals and agg_vals:
-            cand.quality = w_spec * (sum(spec_vals) / len(spec_vals)) + (1 - w_spec) * (sum(agg_vals) / len(agg_vals))
-        elif spec_vals:
-            cand.quality = sum(spec_vals) / len(spec_vals)
-        elif agg_vals:
-            cand.quality = sum(agg_vals) / len(agg_vals)
+                    active_boards = ()
+        elif spec_mean is not None and agg_mean is not None:
+            w_eff = w_spec if len(spec) <= 1 else w_spec * (len(spec_items) / (len(spec_items) + 1.0))
+            cand.quality = w_eff * spec_mean + (1.0 - w_eff) * agg_mean
+            active_boards = tuple(sorted(cand.scores))
+        elif spec_mean is not None:
+            if agg and len(spec_items) >= 2 and len(scored) >= _ANCHOR_MIN_MODELS:
+                cand.quality = 0.85 * spec_mean + 0.15 * 50.0
+            else:
+                cand.quality = spec_mean
+            active_boards = tuple(sorted(cand.scores))
+        elif agg_mean is not None:
+            cand.quality = agg_mean
+            active_boards = tuple(sorted(cand.scores))
         else:
             cand.quality = 0.0
-        cand.evidence = tuple(sorted(cand.scores))
-        # weak = fewer than two contributing boards (zero-board candidates
-        # included); multi-board data is what makes a strong label achievable.
+            active_boards = ()
+        cand.evidence = active_boards
+        # weak = fewer than two contributing active-tier boards (zero-board
+        # candidates and two-tier fallback misses included).
         cand.weak_evidence = len(cand.evidence) < 2
         cis = [cand.score_cis[s] for s in cand.scores if s in cand.score_cis]
         cand.quality_ci = max(cis) if cis else None

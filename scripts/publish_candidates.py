@@ -172,6 +172,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="optional JSON map of provider credit balances (or set HULL_PROVIDER_CREDITS_JSON)",
     )
+    parser.add_argument(
+        "--include-local",
+        action="store_true",
+        default=False,
+        help="include local ONNX models (fastretrieval_local) alongside cloud catalogs (default: False / cloud mode)",
+    )
     args = parser.parse_args(argv)
 
     provider_credits = _load_provider_credits(args.provider_credits_json)
@@ -186,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
             refresh=args.refresh,
             status_out=source_status,
             provider_credits=provider_credits,
+            include_local=args.include_local,
         )
         tasks[name] = {
             "or_backbone_empty": not ranked,

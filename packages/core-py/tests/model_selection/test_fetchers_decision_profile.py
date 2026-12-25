@@ -561,10 +561,16 @@ def test_jev_decision_index_captures_calibration_metadata(monkeypatch):
     assert src.calibration["clef"]["brier_score"] == pytest.approx(0.11)
 
 
-def test_embedding_and_rerank_profiles_use_11_2026_boards():
-    """Embedding & rerank use 11/2026 specialized boards and require ZDR."""
-    assert set(TASKS["translation"].specialized_sources) == {"wmt25_gmtr", "wmt24pp"}
-    assert TASKS["embedding"].specialized_sources == ("rteb_holdout", "mteb_v2", "vidore_v3")
-    assert TASKS["rerank"].specialized_sources == ("mteb_v2_crossencoder", "air_bench", "agentset_rerank")
+def test_embedding_and_rerank_profiles_use_late_2026_boards():
+    """Embedding, rerank & translation use verified late-2026 boards and ZDR."""
+    assert set(TASKS["translation"].specialized_sources) == {"arena_non_english"}
+    assert TASKS["embedding"].specialized_sources == (
+        "mteb_v2",
+        "rteb_holdout",
+        "rteb_health_v1",
+        "beir",
+        "agentset_elo",
+    )
+    assert TASKS["rerank"].specialized_sources == ("agentset_rerank", "mteb_v2_crossencoder")
     assert TASKS["embedding"].constraints.require_zdr is True
     assert TASKS["rerank"].constraints.require_zdr is True

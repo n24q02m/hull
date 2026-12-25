@@ -200,7 +200,13 @@ def test_fastretrieval_local_source_registers_and_preserves_zero_cost():
             "vidore_v3", {"qwen-qwen3-embedding-0-6b": SourceRecord("Qwen/Qwen3-Embedding-0.6B", score=68.0)}
         ),
     }
-    cands = candidates(emb_task, sources=sources)
+    # Default cloud mode (include_local=False) MUST EXCLUDE local ONNX models!
+    cloud_cands = candidates(emb_task, sources=sources)
+    assert all(c.provider != "local" for c in cloud_cands)
+    assert "n24q02m/Qwen3-Embedding-0.6B-ONNX" not in {c.or_slug for c in cloud_cands}
+
+    # Opt-in local mode (include_local=True): local $0 cost is kept and passes ZDR
+    cands = candidates(emb_task, sources=sources, include_local=True)
     by_slug = {c.or_slug: c for c in cands}
     local_cand = by_slug["n24q02m/Qwen3-Embedding-0.6B-ONNX"]
     assert local_cand.provider == "local"
@@ -426,7 +432,9 @@ def test_publish_candidates_strict_health_fails_loud_and_passes_when_healthy(
     monkeypatch.delenv("NEON_AI_GATEWAY_BASE_URL", raising=False)
 
     # Case 1: Backbone returns 0 models -> --strict-health exits non-zero (1)
-    def empty_candidates(name, *, cache=None, refresh=False, status_out=None, provider_credits=None):
+    def empty_candidates(
+        name, *, cache=None, refresh=False, status_out=None, provider_credits=None, include_local=False
+    ):
         if status_out is not None:
             status_out["openrouter_models"] = {"status": "missing", "row_count": 0, "reason": "empty_fetch"}
         return []
@@ -454,7 +462,9 @@ def test_publish_candidates_strict_health_fails_loud_and_passes_when_healthy(
         evidence=("b1", "b2"),
     )
 
-    def one_profile_empty(name, *, cache=None, refresh=False, status_out=None, provider_credits=None):
+    def one_profile_empty(
+        name, *, cache=None, refresh=False, status_out=None, provider_credits=None, include_local=False
+    ):
         if status_out is not None:
             status_out["openrouter_models"] = {"status": "ok", "row_count": 100}
             status_out["aa_decision_index_v2_1"] = {
@@ -473,9 +483,11 @@ def test_publish_candidates_strict_health_fails_loud_and_passes_when_healthy(
 
     # Case 3: Active backbone >0 models AND every required profile >=1 candidate (optional AA skipped) -> exits 0
     seen_credits: list[object] = []
+    seen_local: list[bool] = []
 
-    def all_healthy(name, *, cache=None, refresh=False, status_out=None, provider_credits=None):
+    def all_healthy(name, *, cache=None, refresh=False, status_out=None, provider_credits=None, include_local=False):
         seen_credits.append(provider_credits)
+        seen_local.append(include_local)
         if status_out is not None:
             status_out["openrouter_models"] = {"status": "ok", "row_count": 100}
             status_out["aa_decision_index_v2_1"] = {
@@ -499,6 +511,11 @@ def test_publish_candidates_strict_health_fails_loud_and_passes_when_healthy(
         )
     assert rc == 0
     assert seen_credits and seen_credits[0] == {"neon": {"credit_usd": 250.0, "min_reserve_usd": 10.0}}
+    assert seen_local and all(flag is False for flag in seen_local)
+    seen_local.clear()
+    with patch.object(publisher, "candidates", side_effect=all_healthy):
+        assert publisher.main(["--out", str(out_ok), "--include-local"]) == 0
+    assert seen_local and all(flag is True for flag in seen_local)
     snap = json.loads(out_ok.read_text(encoding="utf-8"))
     assert len(snap["tasks"]) == len(TASKS)
     assert snap["tasks"]["translation"]["candidates"][0]["provider"] == "openrouter"

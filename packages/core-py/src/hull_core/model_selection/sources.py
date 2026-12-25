@@ -63,13 +63,15 @@ AA_DECISION_INDEX_V21_URL = "https://artificialanalysis.ai/api/v2/language/decis
 # anonymous); the author's space ships the same leaderboard as CSV with a
 # richer schema ("author/model_name", "UGI <trophy>") — still public.
 UGI_CSV_URL = "https://huggingface.co/spaces/DontPlanToEnd/UGI-Leaderboard/resolve/main/ugi-leaderboard-data.csv"
-# LMArena leaderboard releases (dataset, updated near-daily; the old
-# spaces/.../arena-leaderboard/resolve/main/leaderboard_table.parquet path
-# 404s — verified 2026-10-07). One parquet carries every category view;
-# ``ArenaSource`` reads the ``overall`` category.
-ARENA_PARQUET_URL = (
-    "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main/text/latest-00000-of-00001.parquet"
+# LMArena leaderboard releases (dataset, updated daily on Hugging Face).
+# Style-controlled views live under ``*_style_control`` subsets with
+# ``category == "overall"`` (or task slices like ``non_english``,
+# ``creative_writing``, ``instruction_following``, ``ocr``,
+# ``industry_medicine_and_healthcare``).
+ARENA_SUBSET_URL = (
+    "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main/{subset}/latest-00000-of-00001.parquet"
 )
+ARENA_PARQUET_URL = ARENA_SUBSET_URL.format(subset="text_style_control")
 
 VALS_BENCH_URL = "https://www.vals.ai/benchmarks/{board}"
 BENCHLM_MD_URL = "https://benchlm.ai/md/index.md"
@@ -118,12 +120,15 @@ GAIA_RESULTS_URL = (
 S1MB_URL = "https://hotchpotch-s1mb-leaderboard.hf.space/api/display"
 SYSTEM_ONE_BENCH_URL = "https://systemonebench.dev/results.json"
 SYSTEM_ONE_BENCH_META_URL = "https://systemonebench.dev/meta.json"
-RTEB_HOLDOUT_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28beta%29/scores"
+RTEB_HOLDOUT_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28eng%2C%20v1%29/scores"
 RTEB_HOLDOUT_FALLBACK_URLS: tuple[str, ...] = (
     RTEB_HOLDOUT_URL,
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28beta%29/scores",
     "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB/scores",
     "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28v1%29/scores",
 )
+RTEB_HEALTH_V1_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28Health%2C%20v1%29/scores"
+BEIR_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/BEIR/scores"
 MTEB_V2_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/MTEB%28Multilingual%2C%20v2%29/scores"
 VIDORE_V3_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/ViDoRe%28v3%29/scores"
 MTEB_V2_CROSSENCODER_URL = (
@@ -743,42 +748,71 @@ def _read_parquet_rows(blob: bytes) -> list[dict[str, Any]]:
 class ArenaSource(_BaseSource):
     """LMArena via the ``lmarena-ai/leaderboard-dataset`` HF release — Elo board.
 
-    Prefers ``overall_style_control`` (Style Control Elo) when present, falling
-    back to ``overall`` when the snapshot carries only unadjusted ratings.
+    Reads ``text_style_control`` (or another subset like ``vision_style_control``,
+    ``document_style_control``, ``text_factuality``) and filters on ``category``.
+    Strips effort/tier/snapshot suffixes (``(Max)/(High)/(xHigh)/(Medium)/(Low)``)
+    so late-2026 frontier models join OpenRouter routes cleanly, keeping the
+    highest observed rating per base model.
     """
 
-    name = "arena"
     ttl_seconds = WEEK
 
+    def __init__(
+        self,
+        name: str = "arena",
+        *,
+        subset: str = "text_style_control",
+        category: str = "overall",
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.subset = subset
+        self.category = category
+
     def _fetch(self) -> dict[str, SourceRecord]:
-        rows = _read_parquet_rows(_get_bytes(ARENA_PARQUET_URL))
-        has_style_control = any(str(row.get("category") or "") == "overall_style_control" for row in rows)
-        target_category = "overall_style_control" if has_style_control else "overall"
-        records: dict[str, SourceRecord] = {}
+        url = ARENA_PARQUET_URL if self.subset == "text_style_control" else ARENA_SUBSET_URL.format(subset=self.subset)
+        rows = _read_parquet_rows(_get_bytes(url))
+        target_category = self.category
+        if target_category == "overall" and any(
+            str(row.get("category") or "") == "overall_style_control" for row in rows
+        ):
+            target_category = "overall_style_control"
+        best: dict[str, tuple[float, SourceRecord]] = {}
         dates: list[str] = []
         for row in rows:
             if str(row.get("category") or "overall") != target_category:
                 continue
-            name = str(row.get("model_name") or "").strip()
+            raw_name = str(row.get("model_name") or "").strip()
+            name = raw_name
+            for _ in range(3):
+                stripped = _ARENA_SNAPSHOT_SUFFIX.sub("", _ARENA_TIER_SUFFIX.sub("", name)).strip()
+                if stripped == name:
+                    break
+                name = stripped
             score = _float(row.get("rating"))
             if not name or score is None:
                 continue
-            date = str(row.get("leaderboard_publish_date") or "")
-            if date:
-                dates.append(date)
+            date_str = str(row.get("leaderboard_publish_date") or "")
+            if date_str:
+                dates.append(date_str)
             lo, hi = _float(row.get("rating_lower")), _float(row.get("rating_upper"))
             ci = (hi - lo) / 2 if lo is not None and hi is not None else None
+            key = slugify(name)
+            if not key:
+                continue
             rec = SourceRecord(
-                key=slugify(name),
+                key=key,
                 name=name,
                 score=score,
                 score_ci=ci,
-                board_version=date or None,
+                board_version=date_str or None,
                 raw=dict(row),
             )
-            records[rec.key] = rec
+            prev = best.get(key)
+            if prev is None or score > prev[0]:
+                best[key] = (score, rec)
         self.board_updated_at = max(dates) if dates else None
-        return records
+        return {k: rec for k, (_, rec) in best.items()}
 
 
 # --- boards-v2 fetchers (2026-10-09 directive: closed-inclusive boards + OR usage)
@@ -807,7 +841,10 @@ OR_USAGE_DAILY_URL = "https://openrouter.ai/api/v1/datasets/rankings-daily"
 OR_USAGE_FRONTEND_URL = "https://openrouter.ai/api/frontend/v1/rankings/models"
 OR_USAGE_WINDOW_DAYS = 30
 
-_ARENA_TIER_SUFFIX = re.compile(r"\s*\((?:Max|High|xHigh)\)\s*$")
+_ARENA_TIER_SUFFIX = re.compile(
+    r"\s*\((?:Max|xHigh|High|Medium|Low|Minimal|Thinking|No Thinking)\)\s*$",
+    re.I,
+)
 _ARENA_SNAPSHOT_SUFFIX = re.compile(r"\s*\(\d{3,4}\)\s*$")
 _WMT25_LATEX_TOKEN = re.compile(r"\\[a-zA-Z]+")
 _OR_PERMASLUG_DATE_TAIL = re.compile(r"-\d{8}$")
@@ -1319,22 +1356,41 @@ class MtebRerankingSource(_MtebFamilySource):
 
 
 def _parse_vals_table(html: str) -> dict[str, SourceRecord]:
-    """vals.ai accessibility table: rank, model link (/models/<slug>), accuracy%."""
+    """vals.ai accessibility table: rank, model link (/models/<slug>), [scaffold], accuracy%.
+
+    Explicitly prefers cells containing ``%`` so the leading ``Rank`` integer
+    column (``<td>1</td>``) is never mistaken for an accuracy score. When a
+    model appears on multiple rows (e.g. different agent harnesses on
+    ``terminal-bench-4-1`` or ``swebench``), keeps the highest accuracy.
+    """
     records: dict[str, SourceRecord] = {}
     for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
         m = re.search(r'<a[^>]+href="/models/([^"]+)"[^>]*>(.*?)</a>', tr, re.S)
         if not m:
             continue
         slug, name = m.group(1), _strip_tags(m.group(2))
+        cells = [_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
         score = None
-        for cell in (_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)):
-            pct = _parse_pct(cell)
-            if pct is not None:
-                score = pct
-                break
+        for cell in cells:
+            if "%" in cell:
+                pct = _parse_pct(cell)
+                if pct is not None:
+                    score = pct
+                    break
+        if score is None:
+            # Fallback only on non-rank cells (skip cells[0] which is Rank).
+            for cell in cells[1:]:
+                if "$" in cell:
+                    continue
+                pct = _parse_pct(cell)
+                if pct is not None:
+                    score = pct
+                    break
         if score is None or not slug:
             continue
-        records[slug] = SourceRecord(key=slug, name=name, score=score)
+        prev = records.get(slug)
+        if prev is None or (prev.score is not None and score > prev.score):
+            records[slug] = SourceRecord(key=slug, name=name, score=score)
     return records
 
 
@@ -2159,6 +2215,41 @@ class MtebV2Source(_BaseSource):
         return _parse_mteb_v2_json(_get_json(MTEB_V2_URL))
 
 
+class MtebBackendBenchmarkSource(_BaseSource):
+    """Generic MTEB backend benchmark fetcher (e.g. ``BEIR``, ``RTEB(Health, v1)``)."""
+
+    ttl_seconds = WEEK
+
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        *,
+        default_version: str | None = None,
+        prefer_private: bool = False,
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.url = url
+        self.default_version = default_version
+        self.prefer_private = prefer_private
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        data = _get_json(self.url)
+        parsed = _parse_mteb_backend_scores(
+            data,
+            default_version=self.default_version,
+            prefer_private=self.prefer_private,
+        )
+        if parsed:
+            return parsed
+        return _parse_json_board(
+            data,
+            score_keys=("mean_task", "ndcg_at_10", "mean", "score", "overall"),
+            default_version=self.default_version,
+        )
+
+
 def _parse_vidore_v3_json(data: Any) -> dict[str, SourceRecord]:
     """Parse ViDoRe(v3) visual document retrieval leaderboard JSON from MTEB backend."""
     parsed = _parse_mteb_backend_scores(data, default_version="v3")
@@ -2415,6 +2506,58 @@ def _parse_scale_html(html: str) -> dict[str, SourceRecord]:
     return {k: rec for k, (_, rec) in best.items()}
 
 
+def _calibrate_scale_subboards(
+    board_scores: dict[str, dict[str, float]],
+) -> dict[str, dict[str, float]]:
+    """Align Scale SEAL sub-boards onto a common scale before per-model averaging.
+
+    Sub-boards differ widely in raw difficulty (e.g. ``rli`` max ~53% vs
+    ``swe_bench_pro_public_v2`` max ~98%). Averaging raw percentages penalizes
+    frontier models tested on harder sub-boards. When multiple models exist on
+    a sub-board, min-max normalize each sub-board to ``0..100`` and align
+    secondary sub-boards onto the broadest sub-board via overlapping mean/std.
+    Single-model sub-boards preserve their raw score untouched.
+    """
+    non_empty = {b: scores for b, scores in board_scores.items() if scores}
+    if not non_empty or all(len(scores) < 2 for scores in non_empty.values()):
+        return non_empty
+
+    normed: dict[str, dict[str, float]] = {}
+    for board, scores in non_empty.items():
+        if len(scores) < 2:
+            normed[board] = dict(scores)
+            continue
+        vals = list(scores.values())
+        lo, hi = min(vals), max(vals)
+        if hi == lo:
+            normed[board] = {k: 100.0 for k in scores}
+        else:
+            normed[board] = {k: (v - lo) / (hi - lo) * 100.0 for k, v in scores.items()}
+
+    # Anchor alignment across sub-boards using the broadest sub-board as reference
+    anchor_board = max(normed, key=lambda b: len(normed[b]))
+    anchor = normed[anchor_board]
+    calibrated: dict[str, dict[str, float]] = {anchor_board: dict(anchor)}
+    for board, scores in normed.items():
+        if board == anchor_board:
+            continue
+        overlap = [k for k in scores if k in anchor]
+        if len(overlap) >= 3:
+            b_vals = [scores[k] for k in overlap]
+            a_vals = [anchor[k] for k in overlap]
+            mu_b = sum(b_vals) / len(b_vals)
+            mu_a = sum(a_vals) / len(a_vals)
+            sd_b = (sum((v - mu_b) ** 2 for v in b_vals) / len(b_vals)) ** 0.5
+            sd_a = (sum((v - mu_a) ** 2 for v in a_vals) / len(a_vals)) ** 0.5
+            if sd_b > 1e-6 and sd_a > 1e-6:
+                lam = len(overlap) / (len(overlap) + 3.0)
+                scale = lam * (sd_a / sd_b) + (1.0 - lam)
+                calibrated[board] = {k: min(max(mu_a + scale * (v - mu_b), 0.0), 100.0) for k, v in scores.items()}
+                continue
+        calibrated[board] = dict(scores)
+    return calibrated
+
+
 class _ScaleMultiBoardSource(_BaseSource):
     """Base fetcher for Scale SEAL SSR leaderboards across multiple sub-boards."""
 
@@ -2422,7 +2565,8 @@ class _ScaleMultiBoardSource(_BaseSource):
     boards: tuple[str, ...] = ()
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        per_model: dict[str, dict[str, float]] = {}
+        per_board: dict[str, dict[str, float]] = {}
+        per_model_raw: dict[str, dict[str, float]] = {}
         per_model_ci: dict[str, dict[str, float]] = {}
         names: dict[str, str] = {}
         for board in self.boards:
@@ -2434,20 +2578,25 @@ class _ScaleMultiBoardSource(_BaseSource):
             for key, rec in _parse_scale_html(html).items():
                 if rec.score is None:
                     continue
-                per_model.setdefault(key, {})[board] = rec.score
+                per_board.setdefault(board, {})[key] = rec.score
+                per_model_raw.setdefault(key, {})[board] = rec.score
                 names.setdefault(key, rec.name)
                 if rec.score_ci is not None:
                     per_model_ci.setdefault(key, {})[board] = rec.score_ci
+        calibrated = _calibrate_scale_subboards(per_board)
+        per_model_cal: dict[str, list[float]] = {}
+        for _board, bscores in calibrated.items():
+            for key, val in bscores.items():
+                per_model_cal.setdefault(key, []).append(val)
         records: dict[str, SourceRecord] = {}
-        for key, bscores in per_model.items():
-            vals = list(bscores.values())
+        for key, vals in per_model_cal.items():
             cis = list(per_model_ci.get(key, {}).values())
             records[key] = SourceRecord(
                 key=key,
                 name=names[key],
                 score=round(sum(vals) / len(vals), 4),
                 score_ci=max(cis) if cis else None,
-                raw={"boards": bscores},
+                raw={"boards": per_model_raw.get(key, {})},
             )
         return records
 
@@ -3024,20 +3173,32 @@ SOURCE_REGISTRY: dict[str, Source] = {
     "neon_gateway_models": NeonGatewayModelsSource(),
     "fastretrieval_local": FastRetrievalLocalSource(),
     "artificial_analysis": ArtificialAnalysisSource(),
-    "arena": ArenaSource(),
+    "arena": ArenaSource("arena", subset="text_style_control", category="overall"),
+    "arena_non_english": ArenaSource("arena_non_english", subset="text_style_control", category="non_english"),
+    "arena_creative_writing": ArenaSource(
+        "arena_creative_writing", subset="text_style_control", category="creative_writing"
+    ),
+    "arena_if": ArenaSource("arena_if", subset="text_style_control", category="instruction_following"),
+    "arena_healthcare": ArenaSource(
+        "arena_healthcare", subset="text_style_control", category="industry_medicine_and_healthcare"
+    ),
+    "arena_factuality": ArenaSource("arena_factuality", subset="text_factuality", category="overall"),
+    "arena_vision": ArenaSource("arena_vision", subset="vision_style_control", category="overall"),
+    "arena_vision_ocr": ArenaSource("arena_vision_ocr", subset="vision_style_control", category="ocr"),
+    "arena_document": ArenaSource("arena_document", subset="document_style_control", category="overall"),
     "ugi": UGISource(),
     "mteb_classification": MtebClassificationSource(),
     "mteb_retrieval": MtebRetrievalSource(),
     "mteb_sts": MtebStsSource(),
     "mteb_reranking": MtebRerankingSource(),
-    # vals.ai boards (static Astro tables, research §1)
+    # vals.ai boards (static Astro tables, Accuracy% parser fixed 2026-12-25)
     "vals_index": ValsSource("vals_index", "vals_index"),
     "vals_medscribe": ValsSource("vals_medscribe", "medscribe"),
+    "vals_medcode": ValsSource("vals_medcode", "medcode"),
+    "vals_multimodal_index": ValsSource("vals_multimodal_index", "vals_multimodal_index"),
+    "vals_terminal_bench": ValsSource("vals_terminal_bench", "terminal-bench-4-1"),
+    "vals_swebench": ValsSource("vals_swebench", "swebench"),
     "vals_cua_bench": ValsSource("vals_cua_bench", "cua_bench"),
-    # boards-v2 (2026-10-09): LegalBench proxy board — classification has no
-    # living specialized board (mteb_classification only joined embedding
-    # models); this is an explicitly-labeled proxy, not a chat-classification
-    # board.
     "vals_legal_bench": ValsSource("vals_legal_bench", "legal_bench"),
     # meta-aggregator (markdown alternate, research §1)
     "benchlm": BenchLMSource(),
@@ -3078,8 +3239,10 @@ SOURCE_REGISTRY: dict[str, Source] = {
         "no route (probed 2026-11-20)",
     ),
     "bridge": BridgeSource(),
-    # vision/manga text-in-image (research §2.5)
+    # vision/instruction-following specialized boards (llm-stats)
     "ocrbench": LLMStatsSource("ocrbench", "ocrbench"),
+    "mmmu_pro": LLMStatsSource("mmmu_pro", "mmmu-pro"),
+    "ifbench": LLMStatsSource("ifbench", "ifbench"),
     # story-gen / EQ-Bench suite (research §2.2)
     "eqbench_creative_v3": EqBenchCsvSource(
         "eqbench_creative_v3",
@@ -3112,6 +3275,10 @@ SOURCE_REGISTRY: dict[str, Source] = {
     "s1mb": S1MBSource(),
     "system_one_bench": SystemOneBenchSource(),
     "rteb_holdout": RtebHoldoutSource(),
+    "rteb_health_v1": MtebBackendBenchmarkSource(
+        "rteb_health_v1", RTEB_HEALTH_V1_URL, default_version="v1", prefer_private=True
+    ),
+    "beir": MtebBackendBenchmarkSource("beir", BEIR_URL),
     "mteb_v2": MtebV2Source(),
     "vidore_v3": ViDoReV3Source(),
     "mteb_v2_crossencoder": MtebV2CrossEncoderSource(),

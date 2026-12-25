@@ -1020,3 +1020,94 @@ def test_non_openrouter_custom_typesafe_base_omits_openrouter_zdr_payload():
     assert resp.answers == {"q1": "yes"}
     assert not any(k.lower().startswith("cf-aig-") for k in seen[0].headers)
     assert "provider" not in json.loads(seen[0].content)
+
+
+@pytest.mark.asyncio
+async def test_neon_systemone_routes_to_typesafe_v1_systemone_and_enforces_zdr():
+    from hull_core.llm import NEON_SYSTEMONE_PATH
+
+    assert NEON_SYSTEMONE_PATH == "/typesafe/v1/systemone"
+    assert _endpoint_url("https://ai.neon.tech/v1", NEON_SYSTEMONE_PATH) == "https://ai.neon.tech/typesafe/v1/systemone"
+    assert (
+        _endpoint_url("https://ai.neon.tech/typesafe/v1", NEON_SYSTEMONE_PATH)
+        == "https://ai.neon.tech/typesafe/v1/systemone"
+    )
+    assert (
+        _endpoint_url("https://ai.neon.tech/typesafe", NEON_SYSTEMONE_PATH)
+        == "https://ai.neon.tech/typesafe/v1/systemone"
+    )
+    assert _endpoint_url("https://ai.neon.tech", NEON_SYSTEMONE_PATH) == "https://ai.neon.tech/typesafe/v1/systemone"
+
+    neon_base = "https://br-demo.ai.us-east-2.aws.neon.tech/v1"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _json_response(
+            {
+                "model": "jev-1.16.0",
+                "answers": {
+                    "needs_rag": {"type": "noul", "noul": 0.89},
+                    "tier": {"type": "choice", "choice": "balanced", "confidence": 0.74},
+                },
+                "usage": {"input_tokens": 420, "output_tokens": 73},
+            }
+        )
+
+    questions = {
+        "needs_rag": {"type": "noul", "instructions": "Needs retrieval?"},
+        "tier": {"type": "choice", "instructions": "Tier?", "criteria": {"fast": "Fast", "balanced": "Balanced"}},
+    }
+    state = {"query": "AQI in Hanoi", "context": "AQI 110"}
+
+    with patch("hull_core.llm.transport.vet_api_base", return_value=neon_base):
+        # Fail-closed ZDR: Neon without neon_zdr_verified=True raises ZDRUnavailableError
+        with pytest.raises(ZDRUnavailableError, match="Neon gateway ZDR is not verified"):
+            await asystemone(
+                model="neon/typesafeai-jev-1-16-0",
+                state=state,
+                questions=questions,
+                api_key="neon-key",
+                api_base=neon_base,
+                zdr=True,
+                transport=httpx.MockTransport(handler),
+            )
+
+        # Async with zdr=False succeeds on /typesafe/v1/systemone
+        resp = await asystemone(
+            model="neon/typesafeai-jev-1-16-0",
+            state=state,
+            questions=questions,
+            api_key="neon-key",
+            api_base=neon_base,
+            zdr=False,
+            transport=httpx.MockTransport(handler),
+        )
+        assert isinstance(resp, SystemOneResponse)
+        assert resp.model == "jev-1.16.0"
+        assert resp.answers["needs_rag"]["noul"] == pytest.approx(0.89)
+        assert resp.usage_metrics.prompt_tokens == 420
+        assert resp.usage_metrics.completion_tokens == 73
+        assert resp.usage_metrics.total_tokens == 493
+        assert resp.usage_metrics.zdr_enforced is False
+        assert str(seen[0].url) == "https://br-demo.ai.us-east-2.aws.neon.tech/typesafe/v1/systemone"
+        sent = json.loads(seen[0].content)
+        assert sent["model"] == "typesafeai-jev-1-16-0"
+        assert sent["state"] == state
+        assert "provider" not in sent
+
+        # Sync with explicit provider="neon" + neon_zdr_verified=True
+        resp_sync = systemone(
+            model="typesafeai-jev-1-16-0",
+            provider="neon",
+            state=state,
+            questions=questions,
+            api_key="neon-key",
+            api_base=neon_base,
+            zdr=True,
+            neon_zdr_verified=True,
+            transport=httpx.MockTransport(handler),
+        )
+        assert resp_sync.answers["tier"]["choice"] == "balanced"
+        assert resp_sync.usage_metrics.zdr_enforced is True
+        assert str(seen[1].url) == "https://br-demo.ai.us-east-2.aws.neon.tech/typesafe/v1/systemone"

@@ -62,26 +62,44 @@ def test_decision_profile_uses_11_2026_decision_boards_only():
 
 def test_embedding_and_rerank_boards_and_zdr():
     emb = get_task("embedding")
-    assert set(emb.specialized_sources) == {"rteb_holdout", "mteb_v2", "vidore_v3"}
+    assert set(emb.specialized_sources) == {"mteb_v2", "rteb_holdout", "rteb_health_v1", "beir", "agentset_elo"}
+    assert "vidore_v3" not in emb.specialized_sources
     assert emb.aggregate_sources == ()
     assert emb.constraints.require_zdr is True
 
     rerank = get_task("rerank")
-    assert set(rerank.specialized_sources) == {"mteb_v2_crossencoder", "air_bench", "agentset_rerank"}
+    assert set(rerank.specialized_sources) == {"agentset_rerank", "mteb_v2_crossencoder"}
+    assert "air_bench" not in rerank.specialized_sources
     assert rerank.aggregate_sources == ()
     assert rerank.constraints.require_zdr is True
 
 
-def test_lm_profiles_use_two_tier_lm_general_fallback():
+def test_lm_profiles_use_late_2026_lm_general_and_drop_stale_boards():
     expected_general = (
         "artificial_analysis",
         "epoch_eci",
         "arena",
         "livebench_v2",
         "scale_seal",
+        "vals_index",
         "benchlm",
     )
     assert LM_GENERAL_SOURCES == expected_general
+    stale_dropped = {
+        "wmt25_gmtr",
+        "wmt24pp",
+        "openvlm",
+        "ocrbench",
+        "manga109_v2026",
+        "mangavqa",
+        "vectara_hhem",
+        "vidore_v3",
+        "air_bench",
+        "aiora_triage_eval",
+    }
+    for name, profile in TASKS.items():
+        all_srcs = set(profile.specialized_sources) | set(profile.aggregate_sources)
+        assert not (all_srcs & stale_dropped), f"{name} still references stale boards {all_srcs & stale_dropped}"
     for name in (
         "translation",
         "story-gen",
@@ -94,33 +112,47 @@ def test_lm_profiles_use_two_tier_lm_general_fallback():
         "permissive",
     ):
         p = get_task(name)
-        assert p.two_tier is True, name
         assert p.aggregate_sources == LM_GENERAL_SOURCES, name
 
 
-def test_specialized_lm_profiles_wire_11_2026_boards():
-    assert set(get_task("translation").specialized_sources) == {"wmt25_gmtr", "wmt24pp"}
+def test_specialized_lm_profiles_wire_late_2026_boards():
+    assert set(get_task("translation").specialized_sources) == {"arena_non_english"}
     assert set(get_task("story-gen").specialized_sources) == {
+        "arena_creative_writing",
         "eqbench_creative_v3",
         "eqbench_longform",
         "eqbench4",
     }
     assert set(get_task("healthcare-advice").specialized_sources) == {
         "aa_healthcare_index",
-        "healthbench",
         "vals_medscribe",
-        "vectara_hhem",
+        "vals_medcode",
+        "healthbench",
+        "arena_healthcare",
+        "arena_factuality",
     }
     assert set(get_task("vision").specialized_sources) == {
-        "openvlm",
-        "ocrbench",
-        "manga109_v2026",
-        "mangavqa",
+        "arena_vision",
+        "vals_multimodal_index",
+        "mmmu_pro",
+    }
+    assert set(get_task("manga-text").specialized_sources) == {
+        "arena_vision_ocr",
+        "arena_document",
+        "arena_vision",
+        "vals_multimodal_index",
+    }
+    assert set(get_task("classification").specialized_sources) == {
+        "arena_if",
+        "ifbench",
+        "vals_legal_bench",
     }
     assert set(get_task("agentic").specialized_sources) == {
         "arena_agent",
         "livebench_v2_agentic",
         "scale_agentic",
+        "vals_terminal_bench",
+        "vals_swebench",
     }
     assert "ugi" in get_task("permissive").specialized_sources
 

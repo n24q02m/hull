@@ -36,6 +36,7 @@ from hull_core.http.ssrf import (
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 CF_AI_GATEWAY_HOST = "gateway.ai.cloudflare.com"
 SYSTEMONE_PATH = "/v1/systemone"
+NEON_SYSTEMONE_PATH = "/typesafe/v1/systemone"
 _GATEWAY_TRIP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -390,6 +391,14 @@ def _check_zdr_error_response(status: int, text: str, model: str | None) -> None
 def _endpoint_url(base_url: str, path: str) -> str:
     base = base_url.rstrip("/")
     clean = path if path.startswith("/") else f"/{path}"
+    if clean == NEON_SYSTEMONE_PATH:
+        if base.endswith("/typesafe/v1"):
+            return f"{base}/systemone"
+        if base.endswith("/typesafe"):
+            return f"{base}/v1/systemone"
+        if base.endswith("/v1"):
+            return f"{base[:-3]}{NEON_SYSTEMONE_PATH}"
+        return f"{base}{NEON_SYSTEMONE_PATH}"
     if clean == SYSTEMONE_PATH and base.endswith("/v1"):
         return f"{base}/systemone"
     if base.endswith("/v1") and clean.startswith("/v1/"):
@@ -1051,7 +1060,7 @@ async def arerank(
 async def asystemone(
     *,
     model: str,
-    state: list[dict[str, Any]] | str,
+    state: Mapping[str, Any] | list[dict[str, Any]] | str,
     questions: list[dict[str, Any]] | dict[str, Any],
     provider: str | None = None,
     env_prefix: str = "HULL_",
@@ -1073,8 +1082,12 @@ async def asystemone(
     transport: httpx.AsyncBaseTransport | None = None,
     **kwargs: Any,
 ) -> SystemOneResponse:
-    """Async ``POST /v1/systemone`` request for the ``decision`` profile."""
-    body: dict[str, Any] = {"state": state, "questions": questions, **kwargs}
+    """Async SystemOne request (``POST /v1/systemone`` or Neon ``/typesafe/v1/systemone``)."""
+    body: dict[str, Any] = {
+        "state": dict(state) if isinstance(state, Mapping) else state,
+        "questions": questions,
+        **kwargs,
+    }
     base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
         provider=provider,
@@ -1093,9 +1106,10 @@ async def asystemone(
         extra_headers=extra_headers,
         extra_body=body,
     )
+    endpoint_path = NEON_SYSTEMONE_PATH if effective_provider == "neon" else SYSTEMONE_PATH
     data = await _apost_json(
         base_url=base_url,
-        path=SYSTEMONE_PATH,
+        path=endpoint_path,
         headers=headers,
         payload=payload,
         timeout=timeout,
@@ -1119,7 +1133,7 @@ async def asystemone(
 def systemone(
     *,
     model: str,
-    state: list[dict[str, Any]] | str,
+    state: Mapping[str, Any] | list[dict[str, Any]] | str,
     questions: list[dict[str, Any]] | dict[str, Any],
     provider: str | None = None,
     env_prefix: str = "HULL_",
@@ -1141,8 +1155,12 @@ def systemone(
     transport: httpx.BaseTransport | None = None,
     **kwargs: Any,
 ) -> SystemOneResponse:
-    """Sync sibling of :func:`asystemone` for ``POST /v1/systemone``."""
-    body: dict[str, Any] = {"state": state, "questions": questions, **kwargs}
+    """Sync sibling of :func:`asystemone` for ``POST /v1/systemone`` or Neon ``/typesafe/v1/systemone``."""
+    body: dict[str, Any] = {
+        "state": dict(state) if isinstance(state, Mapping) else state,
+        "questions": questions,
+        **kwargs,
+    }
     base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
         provider=provider,
@@ -1161,9 +1179,10 @@ def systemone(
         extra_headers=extra_headers,
         extra_body=body,
     )
+    endpoint_path = NEON_SYSTEMONE_PATH if effective_provider == "neon" else SYSTEMONE_PATH
     data = _post_json(
         base_url=base_url,
-        path=SYSTEMONE_PATH,
+        path=endpoint_path,
         headers=headers,
         payload=payload,
         timeout=timeout,

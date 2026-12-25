@@ -38,6 +38,8 @@ def _dominates(a: ModelCandidate, b: ModelCandidate) -> bool:
 
 
 def _known_cost(cand: ModelCandidate) -> float | None:
+    if cand.effective_task_cost_1m is not None:
+        return cand.effective_task_cost_1m
     return cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else cand.cost_1m_blended
 
 

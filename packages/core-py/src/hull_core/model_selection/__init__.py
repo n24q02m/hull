@@ -63,6 +63,7 @@ from hull_core.model_selection.normalize import (
     anchor_calibrate,
     blend_quality,
     blended_cost_1m,
+    compute_task_costs,
     effective_cash_cost_1m,
     join_sources,
     minmax_normalize,
@@ -107,6 +108,7 @@ __all__ = [
     "SourceStatus",
     "TaskProfile",
     "candidates",
+    "compute_task_costs",
     "effective_cash_cost_1m",
     "enrich_uptime",
     "get_task",
@@ -397,6 +399,7 @@ def candidates(
     cands = [c for c in cands if c not in free]
     for cand in cands:
         cand.effective_cash_cost_1m = effective_cash_cost_1m(cand, provider_credits)
+    compute_task_costs(cands, profile)
     if profile.constraints.require_zdr and sources is None:
         need_zdr = [c for c in cands if c.zdr_available is None and c.provider == "openrouter"]
         if need_zdr:
@@ -428,15 +431,19 @@ def candidates(
     # - Quality-weighted rank sum: ``quality_rank_weight * board_rank +
     #   price_rank`` (default 2.0x quality priority), tie-broken by
     #   ``rank_distance = |board_rank - price_rank|``, then ``board_rank``.
+    def _candidate_cost(c: ModelCandidate) -> float | None:
+        if c.effective_task_cost_1m is not None:
+            return c.effective_task_cost_1m
+        return c.effective_cash_cost_1m if c.effective_cash_cost_1m is not None else c.cost_1m_blended
+
     def _strong(c: ModelCandidate) -> bool:
-        cost = c.effective_cash_cost_1m if c.effective_cash_cost_1m is not None else c.cost_1m_blended
-        return not c.weak_evidence and len(c.evidence) >= 2 and cost is not None
+        return not c.weak_evidence and len(c.evidence) >= 2 and _candidate_cost(c) is not None
 
     strong = [c for c in cands if _strong(c)]
     weak = [c for c in cands if not _strong(c)]
 
     def _cost(c: ModelCandidate) -> float:
-        cost = c.effective_cash_cost_1m if c.effective_cash_cost_1m is not None else c.cost_1m_blended
+        cost = _candidate_cost(c)
         assert cost is not None  # filtered into ``strong`` above
         return cost
 

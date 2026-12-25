@@ -23,6 +23,7 @@ import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -33,6 +34,7 @@ from hull_core.http.ssrf import (
 )
 
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+CF_AI_GATEWAY_HOST = "gateway.ai.cloudflare.com"
 SYSTEMONE_PATH = "/v1/systemone"
 _GATEWAY_TRIP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
@@ -239,7 +241,8 @@ def _strip_cf_aig_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 
 def _is_gateway_url(base_url: str) -> bool:
-    return base_url.rstrip("/") != OPENROUTER_API_BASE
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == CF_AI_GATEWAY_HOST
 
 
 def provider_params(provider: str = "openrouter", *, env_prefix: str = "HULL_") -> dict[str, Any]:
@@ -247,8 +250,8 @@ def provider_params(provider: str = "openrouter", *, env_prefix: str = "HULL_") 
     if not provider:
         return {}
     key_name = provider.strip().lower()
+    prefixes = (env_prefix, "") if env_prefix else ("",)
     if key_name == "openrouter":
-        prefixes = (env_prefix, "") if env_prefix else ("",)
         params: dict[str, Any] = {}
         for pfx in prefixes:
             api_key = os.environ.get(f"{pfx}OPENROUTER_API_KEY")
@@ -261,8 +264,20 @@ def provider_params(provider: str = "openrouter", *, env_prefix: str = "HULL_") 
                 params["api_base"] = api_base.rstrip("/")
                 break
         return params
+    if key_name == "neon":
+        params = {}
+        for pfx in prefixes:
+            api_key = os.environ.get(f"{pfx}NEON_AI_GATEWAY_API_KEY")
+            if api_key:
+                params["api_key"] = api_key
+                break
+        for pfx in prefixes:
+            api_base = os.environ.get(f"{pfx}NEON_AI_GATEWAY_BASE_URL")
+            if api_base:
+                params["api_base"] = api_base.rstrip("/")
+                break
+        return params
     if key_name == "typesafe":
-        prefixes = (env_prefix, "") if env_prefix else ("",)
         params = {}
         for pfx in prefixes:
             api_key = os.environ.get(f"{pfx}TYPESAFE_API_KEY")
@@ -278,13 +293,18 @@ def provider_params(provider: str = "openrouter", *, env_prefix: str = "HULL_") 
     return {}
 
 
-def _provider_of(model: str) -> str:
-    if ":" in model and (":" not in model.split("/", 1)[0] or model.startswith(("openrouter:", "typesafe:"))):
+_KNOWN_PROVIDERS = frozenset({"openrouter", "typesafe", "neon"})
+
+
+def _provider_of(model: str, *, provider: str | None = None) -> str:
+    if provider is not None and provider.strip():
+        return provider.strip().lower()
+    if ":" in model and (":" not in model.split("/", 1)[0] or model.startswith(("openrouter:", "typesafe:", "neon:"))):
         head = model.split(":", 1)[0]
-        if head in {"openrouter", "typesafe"}:
+        if head in _KNOWN_PROVIDERS:
             return head
     head, sep, _ = model.partition("/")
-    if sep and head in {"openrouter", "typesafe"}:
+    if sep and head in _KNOWN_PROVIDERS:
         return head
     return "openrouter"
 
@@ -297,17 +317,38 @@ def _normalize_openrouter_model(model: str) -> str:
     return model
 
 
+def _normalize_model(model: str, provider: str = "openrouter") -> str:
+    if provider == "openrouter":
+        return _normalize_openrouter_model(model)
+    if provider == "neon":
+        if model.startswith("neon/"):
+            return model.removeprefix("neon/")
+        if model.startswith("neon:"):
+            return model.removeprefix("neon:")
+    return model
+
+
 def _validate_and_apply_zdr(
     payload: dict[str, Any],
     *,
     zdr: bool,
     zdr_available: bool | None,
     zdr_endpoints: Sequence[Any] | None,
+    provider: str = "openrouter",
+    neon_zdr_verified: bool = False,
+    is_openrouter_endpoint: bool | None = None,
 ) -> bool:
     if not zdr:
         return False
     if zdr_available is False:
         raise ZDRUnavailableError(f"no ZDR endpoint available for model {payload.get('model')!r}")
+    if provider == "neon":
+        if not neon_zdr_verified:
+            raise ZDRUnavailableError(
+                f"Neon gateway ZDR is not verified for model {payload.get('model')!r}; "
+                "pass neon_zdr_verified=True or zdr=False for non-ZDR workloads"
+            )
+        return True
     if zdr_endpoints is not None:
         has_zdr = False
         for ep in zdr_endpoints:
@@ -320,12 +361,18 @@ def _validate_and_apply_zdr(
         if not has_zdr:
             raise ZDRUnavailableError(f"no ZDR endpoint listed for model {payload.get('model')!r}")
 
-    prov = dict(payload.get("provider") or {})
-    dc = prov.get("data_collection")
-    if dc is not None and str(dc).lower() != "deny":
-        raise ZDRUnavailableError("strict ZDR requires provider.data_collection='deny'")
-    prov["data_collection"] = "deny"
-    payload["provider"] = prov
+    inject_openrouter_provider = (
+        provider == "openrouter"
+        if is_openrouter_endpoint is None
+        else (provider == "openrouter" or is_openrouter_endpoint)
+    )
+    if inject_openrouter_provider:
+        prov = dict(payload.get("provider") or {})
+        dc = prov.get("data_collection")
+        if dc is not None and str(dc).lower() != "deny":
+            raise ZDRUnavailableError("strict ZDR requires provider.data_collection='deny'")
+        prov["data_collection"] = "deny"
+        payload["provider"] = prov
     return True
 
 
@@ -353,12 +400,14 @@ def _endpoint_url(base_url: str, path: str) -> str:
 def _prepare_request(
     *,
     model: str,
+    provider: str | None = None,
     env_prefix: str,
     api_key: str | None,
     api_base: str | None,
     zdr: bool,
     zdr_available: bool | None,
     zdr_endpoints: Sequence[Any] | None,
+    neon_zdr_verified: bool = False,
     collect_log: bool,
     skip_cache: bool | None,
     edge_cache: bool,
@@ -366,18 +415,25 @@ def _prepare_request(
     custom_cache_key: str | None,
     extra_headers: Mapping[str, str] | None,
     extra_body: dict[str, Any],
-) -> tuple[str, dict[str, str], dict[str, Any], bool]:
-    provider = _provider_of(model)
-    resolved = provider_params(provider, env_prefix=env_prefix)
+) -> tuple[str, dict[str, str], dict[str, Any], bool, str]:
+    effective_provider = _provider_of(model, provider=provider)
+    resolved = provider_params(effective_provider, env_prefix=env_prefix)
     effective_key = api_key if api_key is not None else resolved.get("api_key", "")
-    effective_base = (api_base or resolved.get("api_base") or OPENROUTER_API_BASE).rstrip("/")
+    if effective_provider == "neon":
+        raw_base = api_base or resolved.get("api_base") or ""
+        if not raw_base:
+            raise ValueError("Neon provider requires api_base or NEON_AI_GATEWAY_BASE_URL")
+        effective_base = raw_base.rstrip("/")
+    else:
+        effective_base = (api_base or resolved.get("api_base") or OPENROUTER_API_BASE).rstrip("/")
     if effective_base != OPENROUTER_API_BASE:
         vet_api_base(effective_base)
 
+    is_cf_gateway = effective_provider != "neon" and _is_gateway_url(effective_base)
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if effective_key:
         headers["Authorization"] = f"Bearer {effective_key}"
-    if _is_gateway_url(effective_base):
+    if is_cf_gateway:
         headers.update(
             cf_aig_headers(
                 collect_log=collect_log,
@@ -391,15 +447,19 @@ def _prepare_request(
     elif extra_headers:
         headers.update({str(k): str(v) for k, v in extra_headers.items()})
 
+    is_openrouter_endpoint = effective_provider != "neon" and (effective_base == OPENROUTER_API_BASE or is_cf_gateway)
     payload: dict[str, Any] = dict(extra_body)
-    payload["model"] = _normalize_openrouter_model(model)
+    payload["model"] = _normalize_model(model, effective_provider)
     zdr_enforced = _validate_and_apply_zdr(
         payload,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        provider=effective_provider,
+        neon_zdr_verified=neon_zdr_verified,
+        is_openrouter_endpoint=is_openrouter_endpoint,
     )
-    return effective_base, headers, payload, zdr_enforced
+    return effective_base, headers, payload, zdr_enforced, effective_provider
 
 
 def _parse_completion_response(data: Mapping[str, Any], *, zdr_enforced: bool) -> CompletionResponse:
@@ -630,6 +690,7 @@ async def acompletion(
     *,
     model: str,
     messages: list[dict[str, Any]],
+    provider: str | None = None,
     env_prefix: str = "HULL_",
     api_key: str | None = None,
     api_base: str | None = None,
@@ -637,6 +698,7 @@ async def acompletion(
     zdr: bool = True,
     zdr_available: bool | None = None,
     zdr_endpoints: Sequence[Any] | None = None,
+    neon_zdr_verified: bool = False,
     collect_log: bool = False,
     skip_cache: bool | None = None,
     edge_cache: bool = False,
@@ -648,17 +710,19 @@ async def acompletion(
     transport: httpx.AsyncBaseTransport | None = None,
     **kwargs: Any,
 ) -> CompletionResponse | AsyncCompletionStream:
-    """Async chat completion over OpenRouter (or CF AI Gateway) with SSRF + ZDR."""
+    """Async chat completion over OpenRouter, Neon AI Gateway, or CF AI Gateway with SSRF + ZDR."""
     breaker = circuit_breaker or _DEFAULT_BREAKER
     body = {"messages": messages, **kwargs}
-    base_url, headers, payload, zdr_enforced = _prepare_request(
+    base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
+        provider=provider,
         env_prefix=env_prefix,
         api_key=api_key,
         api_base=api_base,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        neon_zdr_verified=neon_zdr_verified,
         collect_log=collect_log,
         skip_cache=skip_cache,
         edge_cache=edge_cache,
@@ -667,11 +731,12 @@ async def acompletion(
         extra_headers=extra_headers,
         extra_body=body,
     )
+    effective_fallback = gateway_fallback and effective_provider != "neon"
     if payload.get("stream"):
         payload.setdefault("stream_options", {"include_usage": True})
 
         async def _iter_lines() -> AsyncIterator[str]:
-            use_gw = _is_gateway_url(base_url) and gateway_fallback
+            use_gw = _is_gateway_url(base_url) and effective_fallback
             targets: list[tuple[str, dict[str, str], bool]] = []
             if use_gw and breaker.is_open():
                 targets.append((OPENROUTER_API_BASE, _strip_cf_aig_headers(headers), False))
@@ -720,7 +785,7 @@ async def acompletion(
         payload=payload,
         timeout=timeout,
         circuit_breaker=breaker,
-        gateway_fallback=gateway_fallback,
+        gateway_fallback=effective_fallback,
         transport=transport,
     )
     return _parse_completion_response(data, zdr_enforced=zdr_enforced)
@@ -730,6 +795,7 @@ def completion(
     *,
     model: str,
     messages: list[dict[str, Any]],
+    provider: str | None = None,
     env_prefix: str = "HULL_",
     api_key: str | None = None,
     api_base: str | None = None,
@@ -737,6 +803,7 @@ def completion(
     zdr: bool = True,
     zdr_available: bool | None = None,
     zdr_endpoints: Sequence[Any] | None = None,
+    neon_zdr_verified: bool = False,
     collect_log: bool = False,
     skip_cache: bool | None = None,
     edge_cache: bool = False,
@@ -751,14 +818,16 @@ def completion(
     """Sync sibling of :func:`acompletion`. Do NOT call from an async loop."""
     breaker = circuit_breaker or _DEFAULT_BREAKER
     body = {"messages": messages, **kwargs}
-    base_url, headers, payload, zdr_enforced = _prepare_request(
+    base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
+        provider=provider,
         env_prefix=env_prefix,
         api_key=api_key,
         api_base=api_base,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        neon_zdr_verified=neon_zdr_verified,
         collect_log=collect_log,
         skip_cache=skip_cache,
         edge_cache=edge_cache,
@@ -767,9 +836,10 @@ def completion(
         extra_headers=extra_headers,
         extra_body=body,
     )
+    effective_fallback = gateway_fallback and effective_provider != "neon"
     if payload.get("stream"):
         payload.setdefault("stream_options", {"include_usage": True})
-        use_gw = _is_gateway_url(base_url) and gateway_fallback
+        use_gw = _is_gateway_url(base_url) and effective_fallback
         target_base = OPENROUTER_API_BASE if (use_gw and breaker.is_open()) else base_url
         target_headers = _strip_cf_aig_headers(headers) if target_base != base_url else headers
         url = _endpoint_url(target_base, "/chat/completions")
@@ -797,7 +867,7 @@ def completion(
         payload=payload,
         timeout=timeout,
         circuit_breaker=breaker,
-        gateway_fallback=gateway_fallback,
+        gateway_fallback=effective_fallback,
         transport=transport,
     )
     return _parse_completion_response(data, zdr_enforced=zdr_enforced)
@@ -847,6 +917,7 @@ async def aembedding(
     model: str,
     input: str | list[str],
     dimensions: int | None = None,
+    provider: str | None = None,
     env_prefix: str = "HULL_",
     api_key: str | None = None,
     api_base: str | None = None,
@@ -854,6 +925,7 @@ async def aembedding(
     zdr: bool = True,
     zdr_available: bool | None = None,
     zdr_endpoints: Sequence[Any] | None = None,
+    neon_zdr_verified: bool = False,
     collect_log: bool = False,
     skip_cache: bool | None = None,
     edge_cache: bool = False,
@@ -865,18 +937,20 @@ async def aembedding(
     transport: httpx.AsyncBaseTransport | None = None,
     **kwargs: Any,
 ) -> EmbeddingResponse:
-    """Call OpenRouter embeddings API with SSRF vetting and ZDR enforcement."""
+    """Call OpenRouter or Neon AI Gateway embeddings API with SSRF vetting and ZDR enforcement."""
     body: dict[str, Any] = {"input": input, **kwargs}
     if dimensions is not None:
         body["dimensions"] = dimensions
-    base_url, headers, payload, zdr_enforced = _prepare_request(
+    base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
+        provider=provider,
         env_prefix=env_prefix,
         api_key=api_key,
         api_base=api_base,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        neon_zdr_verified=neon_zdr_verified,
         collect_log=collect_log,
         skip_cache=skip_cache,
         edge_cache=edge_cache,
@@ -892,7 +966,7 @@ async def aembedding(
         payload=payload,
         timeout=timeout,
         circuit_breaker=circuit_breaker or _DEFAULT_BREAKER,
-        gateway_fallback=gateway_fallback,
+        gateway_fallback=gateway_fallback and effective_provider != "neon",
         transport=transport,
     )
     items = sorted(data.get("data") or [], key=lambda it: int(it.get("index", 0)))
@@ -914,6 +988,7 @@ async def arerank(
     query: str,
     documents: list[str],
     top_n: int | None = None,
+    provider: str | None = None,
     env_prefix: str = "HULL_",
     api_key: str | None = None,
     api_base: str | None = None,
@@ -921,6 +996,7 @@ async def arerank(
     zdr: bool = True,
     zdr_available: bool | None = None,
     zdr_endpoints: Sequence[Any] | None = None,
+    neon_zdr_verified: bool = False,
     collect_log: bool = False,
     skip_cache: bool | None = None,
     edge_cache: bool = False,
@@ -938,14 +1014,16 @@ async def arerank(
     body: dict[str, Any] = {"query": query, "documents": documents, **kwargs}
     if top_n is not None:
         body["top_n"] = top_n
-    base_url, headers, payload, _ = _prepare_request(
+    base_url, headers, payload, _, effective_provider = _prepare_request(
         model=model,
+        provider=provider,
         env_prefix=env_prefix,
         api_key=api_key,
         api_base=api_base,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        neon_zdr_verified=neon_zdr_verified,
         collect_log=collect_log,
         skip_cache=skip_cache,
         edge_cache=edge_cache,
@@ -961,7 +1039,7 @@ async def arerank(
         payload=payload,
         timeout=timeout,
         circuit_breaker=circuit_breaker or _DEFAULT_BREAKER,
-        gateway_fallback=gateway_fallback,
+        gateway_fallback=gateway_fallback and effective_provider != "neon",
         transport=transport,
     )
     results = data.get("results") or []
@@ -975,6 +1053,7 @@ async def asystemone(
     model: str,
     state: list[dict[str, Any]] | str,
     questions: list[dict[str, Any]] | dict[str, Any],
+    provider: str | None = None,
     env_prefix: str = "HULL_",
     api_key: str | None = None,
     api_base: str | None = None,
@@ -982,6 +1061,7 @@ async def asystemone(
     zdr: bool = True,
     zdr_available: bool | None = None,
     zdr_endpoints: Sequence[Any] | None = None,
+    neon_zdr_verified: bool = False,
     collect_log: bool = False,
     skip_cache: bool | None = None,
     edge_cache: bool = False,
@@ -995,14 +1075,16 @@ async def asystemone(
 ) -> SystemOneResponse:
     """Async ``POST /v1/systemone`` request for the ``decision`` profile."""
     body: dict[str, Any] = {"state": state, "questions": questions, **kwargs}
-    base_url, headers, payload, zdr_enforced = _prepare_request(
+    base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
+        provider=provider,
         env_prefix=env_prefix,
         api_key=api_key,
         api_base=api_base,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        neon_zdr_verified=neon_zdr_verified,
         collect_log=collect_log,
         skip_cache=skip_cache,
         edge_cache=edge_cache,
@@ -1018,7 +1100,7 @@ async def asystemone(
         payload=payload,
         timeout=timeout,
         circuit_breaker=circuit_breaker or _DEFAULT_BREAKER,
-        gateway_fallback=gateway_fallback,
+        gateway_fallback=gateway_fallback and effective_provider != "neon",
         transport=transport,
     )
     answers = data.get("answers")
@@ -1039,6 +1121,7 @@ def systemone(
     model: str,
     state: list[dict[str, Any]] | str,
     questions: list[dict[str, Any]] | dict[str, Any],
+    provider: str | None = None,
     env_prefix: str = "HULL_",
     api_key: str | None = None,
     api_base: str | None = None,
@@ -1046,6 +1129,7 @@ def systemone(
     zdr: bool = True,
     zdr_available: bool | None = None,
     zdr_endpoints: Sequence[Any] | None = None,
+    neon_zdr_verified: bool = False,
     collect_log: bool = False,
     skip_cache: bool | None = None,
     edge_cache: bool = False,
@@ -1059,14 +1143,16 @@ def systemone(
 ) -> SystemOneResponse:
     """Sync sibling of :func:`asystemone` for ``POST /v1/systemone``."""
     body: dict[str, Any] = {"state": state, "questions": questions, **kwargs}
-    base_url, headers, payload, zdr_enforced = _prepare_request(
+    base_url, headers, payload, zdr_enforced, effective_provider = _prepare_request(
         model=model,
+        provider=provider,
         env_prefix=env_prefix,
         api_key=api_key,
         api_base=api_base,
         zdr=zdr,
         zdr_available=zdr_available,
         zdr_endpoints=zdr_endpoints,
+        neon_zdr_verified=neon_zdr_verified,
         collect_log=collect_log,
         skip_cache=skip_cache,
         edge_cache=edge_cache,
@@ -1082,7 +1168,7 @@ def systemone(
         payload=payload,
         timeout=timeout,
         circuit_breaker=circuit_breaker or _DEFAULT_BREAKER,
-        gateway_fallback=gateway_fallback,
+        gateway_fallback=gateway_fallback and effective_provider != "neon",
         transport=transport,
     )
     answers = data.get("answers")

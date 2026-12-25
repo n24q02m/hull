@@ -61,6 +61,7 @@ from hull_core.model_selection.normalize import (
     ModelCandidate,
     blend_quality,
     blended_cost_1m,
+    effective_cash_cost_1m,
     join_sources,
     minmax_normalize,
     passes_constraints,
@@ -79,6 +80,8 @@ from hull_core.model_selection.registry import (
 )
 from hull_core.model_selection.sources import (
     SOURCE_REGISTRY,
+    FastRetrievalLocalSource,
+    NeonGatewayModelsSource,
     Source,
     SourceRecord,
     SourceStatus,
@@ -93,13 +96,16 @@ __all__ = [
     "SOURCE_REGISTRY",
     "TASKS",
     "Constraints",
+    "FastRetrievalLocalSource",
     "FileCache",
     "ModelCandidate",
+    "NeonGatewayModelsSource",
     "Source",
     "SourceRecord",
     "SourceStatus",
     "TaskProfile",
     "candidates",
+    "effective_cash_cost_1m",
     "enrich_uptime",
     "get_task",
     "pick",
@@ -139,6 +145,7 @@ def _record_status(
     board_updated_at: str | None = None,
     attribution: str | None = None,
     requires_golden_set_confirmation: bool = False,
+    optional: bool = False,
 ) -> None:
     if status_out is not None:
         status_out[name] = SourceStatus(
@@ -149,6 +156,7 @@ def _record_status(
             board_updated_at=board_updated_at,
             attribution=attribution,
             requires_golden_set_confirmation=requires_golden_set_confirmation,
+            optional=optional,
         ).to_dict()
 
 
@@ -226,7 +234,17 @@ def _fetch_source(
                 fetched_at=_fetched_iso(cache.fetched_at(source.name)),
             )
             return {k: SourceRecord.from_dict(v) for k, v in stale.items()}
-    _record_status(status_out, source.name, "missing", reason=reason)
+    is_optional_free_key = bool(getattr(source, "optional_on_free_key", False)) and reason in (
+        "aa_api_key_required",
+        "aa_decision_index_optional_on_free_key",
+    )
+    _record_status(
+        status_out,
+        source.name,
+        "optional" if is_optional_free_key else "missing",
+        reason=reason,
+        optional=is_optional_free_key,
+    )
     return records
 
 
@@ -237,6 +255,7 @@ def candidates(
     cache: FileCache | None = None,
     sources: Mapping[str, Source] | None = None,
     status_out: dict[str, dict[str, Any]] | None = None,
+    provider_credits: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[ModelCandidate]:
     """Ranked candidate list for a task, rank-aggregated (board mean + price),
     dominance-filtered, weak after.
@@ -251,26 +270,54 @@ def candidates(
     can be reused across ``candidates()`` calls (the publisher does exactly
     that for its ``source_status`` snapshot block).
 
-    Returns ``[]`` when the OpenRouter backbone is missing or empty
+    ``provider_credits`` (optional) maps provider name -> ``{"credit_usd": ...,
+    "min_reserve_usd": ...}`` so active credits discount ``effective_cash_cost_1m``
+    and naturally prefer credited routes (e.g. Neon) over cash-burning providers
+    while preserving quality/ZDR gates and auto-reverting when credits drop to
+    or below ``min_reserve_usd``.
+
+    Returns ``[]`` when no catalog backbone supplies rows
     (``or_backbone_empty`` is logged): without catalog rows there is nothing
     the module is allowed to auto-promote. Free-tier (':free') models are
-    never selected; $0 catalog prices without the suffix (OR rerank
-    segments) count as unpriced, not free.
+    never selected; $0 OpenRouter catalog prices without the suffix (OR rerank
+    segments) count as unpriced, not free, whereas ``provider="local"`` keeps
+    ``cost_1m_blended=0.0``.
     """
     profile = get_task(task)
     registry = sources if sources is not None else SOURCE_REGISTRY
     use_cache = cache if sources is None else None  # fixtures/plugins do not write cache
 
     or_source = registry.get("openrouter_models")
-    if or_source is None:
+    neon_source = registry.get("neon_gateway_models")
+    local_source = registry.get("fastretrieval_local")
+
+    use_neon = neon_source is not None and (
+        sources is not None or (isinstance(neon_source, NeonGatewayModelsSource) and neon_source.is_configured())
+    )
+    use_local = local_source is not None and (sources is not None or profile.name in ("embedding", "rerank"))
+
+    if or_source is None and not use_neon and not use_local:
         logger.warning("model_selection: missing openrouter_models backbone")
         _record_status(status_out, "openrouter_models", "missing", reason="backbone_source_absent")
         return []
-    or_records = _fetch_source(or_source, use_cache, refresh, status_out)
+
+    catalog_records: dict[str, SourceRecord] = {}
+    if or_source is not None:
+        catalog_records.update(_fetch_source(or_source, use_cache, refresh, status_out))
+    if use_neon and neon_source is not None:
+        catalog_records.update(_fetch_source(neon_source, use_cache, refresh, status_out))
+    if use_local and local_source is not None:
+        local_rows = _fetch_source(local_source, use_cache, refresh, status_out)
+        if sources is None and profile.name in ("embedding", "rerank"):
+            want_seg = "embeddings" if profile.name == "embedding" else "rerank"
+            local_rows = {k: v for k, v in local_rows.items() if want_seg in (v.raw.get("_or_segments") or [])}
+        catalog_records.update(local_rows)
+
+    or_records = catalog_records
     if not or_records:
         logger.warning(
-            "model_selection or_backbone_empty: task=%s — no OpenRouter-listed models to "
-            "auto-promote; pass a sources override with joinable OR-catalog entries to proceed",
+            "model_selection or_backbone_empty: task=%s — no catalog-listed models to "
+            "auto-promote; pass a sources override with joinable catalog entries to proceed",
             profile.name,
         )
         return []
@@ -330,7 +377,7 @@ def candidates(
     free = [c for c in cands if c.cost_1m_blended == 0 and str(c.or_slug or "").endswith(":free")]
     unpriced_zero = 0
     for cand in cands:
-        if cand.cost_1m_blended == 0 and cand not in free:
+        if cand.cost_1m_blended == 0 and cand not in free and cand.provider != "local":
             cand.cost_1m_blended = None
             unpriced_zero += 1
     if free:
@@ -338,8 +385,10 @@ def candidates(
     if unpriced_zero:
         logger.info("model_selection: %d $0-catalog rows treated as unpriced", unpriced_zero)
     cands = [c for c in cands if c not in free]
+    for cand in cands:
+        cand.effective_cash_cost_1m = effective_cash_cost_1m(cand, provider_credits)
     if profile.constraints.require_zdr and sources is None:
-        need_zdr = [c for c in cands if c.zdr_available is None]
+        need_zdr = [c for c in cands if c.zdr_available is None and c.provider == "openrouter"]
         if need_zdr:
             enrich_uptime(need_zdr, limit=20)
     cands = [c for c in cands if passes_constraints(c, profile.constraints)]
@@ -376,14 +425,16 @@ def candidates(
     # unpriced models cannot take a price rank — both trail with
     # pareto_rank=None.
     def _strong(c: ModelCandidate) -> bool:
-        return len(c.scores) >= 2 and c.cost_1m_blended is not None
+        cost = c.effective_cash_cost_1m if c.effective_cash_cost_1m is not None else c.cost_1m_blended
+        return len(c.scores) >= 2 and cost is not None
 
     strong = [c for c in cands if _strong(c)]
     weak = [c for c in cands if not _strong(c)]
 
     def _cost(c: ModelCandidate) -> float:
-        assert c.cost_1m_blended is not None  # filtered into ``strong`` above
-        return c.cost_1m_blended
+        cost = c.effective_cash_cost_1m if c.effective_cash_cost_1m is not None else c.cost_1m_blended
+        assert cost is not None  # filtered into ``strong`` above
+        return cost
 
     def _mean_score(c: ModelCandidate) -> float:
         return sum(c.scores.values()) / len(c.scores)
@@ -435,9 +486,13 @@ def pick(
     refresh: bool = False,
     cache: FileCache | None = None,
     sources: Mapping[str, Source] | None = None,
+    provider_credits: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> ModelCandidate | None:
     """Pick one model per strategy; ``None`` when no candidate survives."""
-    return _pick(candidates(task, refresh=refresh, cache=cache, sources=sources), strategy)
+    return _pick(
+        candidates(task, refresh=refresh, cache=cache, sources=sources, provider_credits=provider_credits),
+        strategy,
+    )
 
 
 def enrich_uptime(cands: list[ModelCandidate], *, limit: int = 20) -> list[ModelCandidate]:

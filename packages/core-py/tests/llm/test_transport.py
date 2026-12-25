@@ -817,3 +817,206 @@ async def test_remaining_transport_branches(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(gw_stream, AsyncCompletionStream)
     _ = [chunk async for chunk in gw_stream]
     assert gw_stream.collected_text == "gw-stream-ok"
+
+
+# --- Multi-provider Neon AI Gateway isolation & ZDR tests --------------------
+
+
+def test_is_gateway_url_restricted_to_cloudflare_ai_gateway():
+    from hull_core.llm.transport import _is_gateway_url
+
+    assert _is_gateway_url("https://gateway.ai.cloudflare.com/v1/acc/gw/openrouter") is True
+    assert _is_gateway_url("https://GATEWAY.AI.CLOUDFLARE.COM/v1/acc/gw/openrouter") is True
+    assert _is_gateway_url(OPENROUTER_API_BASE) is False
+    assert _is_gateway_url("https://ai-gateway.neon.tech/v1") is False
+    assert _is_gateway_url("https://api.example.com/v1") is False
+
+
+def test_provider_params_and_provider_of_support_neon(monkeypatch: pytest.MonkeyPatch):
+    from hull_core.llm.transport import _normalize_model
+
+    for var in (
+        "HULL_NEON_AI_GATEWAY_API_KEY",
+        "NEON_AI_GATEWAY_API_KEY",
+        "HULL_NEON_AI_GATEWAY_BASE_URL",
+        "NEON_AI_GATEWAY_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert provider_params("neon", env_prefix="HULL_") == {}
+
+    monkeypatch.setenv("NEON_AI_GATEWAY_API_KEY", "neon-unprefixed")
+    monkeypatch.setenv("NEON_AI_GATEWAY_BASE_URL", "https://ai-gateway.neon.tech/v1/")
+    assert provider_params("neon", env_prefix="HULL_") == {
+        "api_key": "neon-unprefixed",
+        "api_base": "https://ai-gateway.neon.tech/v1",
+    }
+
+    monkeypatch.setenv("HULL_NEON_AI_GATEWAY_API_KEY", "neon-prefixed")
+    monkeypatch.setenv("HULL_NEON_AI_GATEWAY_BASE_URL", "https://custom.neon.tech/v1/")
+    assert provider_params("neon", env_prefix="HULL_") == {
+        "api_key": "neon-prefixed",
+        "api_base": "https://custom.neon.tech/v1",
+    }
+
+    assert _provider_of("neon/qwen35-122b-a10b") == "neon"
+    assert _provider_of("neon:qwen35-122b-a10b") == "neon"
+    assert _provider_of("qwen35-122b-a10b", provider="neon") == "neon"
+    assert _normalize_model("neon/qwen35-122b-a10b", "neon") == "qwen35-122b-a10b"
+    assert _normalize_model("neon:glm-5-3-flash", "neon") == "glm-5-3-flash"
+    assert _normalize_model("glm-5-3-flash", "neon") == "glm-5-3-flash"
+
+
+@pytest.mark.asyncio
+async def test_neon_transport_isolation_no_cf_headers_no_openrouter_fallback(monkeypatch: pytest.MonkeyPatch):
+    neon_base = "https://ai-gateway.neon.tech/v1"
+    monkeypatch.setenv("HULL_NEON_AI_GATEWAY_API_KEY", "neon-secret-key")
+    monkeypatch.setenv("HULL_NEON_AI_GATEWAY_BASE_URL", neon_base)
+
+    seen_requests: list[httpx.Request] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.url.path.endswith("/embeddings"):
+            return _json_response(
+                {
+                    "model": "qwen3-embedding-0-6b",
+                    "data": [{"index": 0, "embedding": [0.25, 0.75]}],
+                    "usage": {"prompt_tokens": 6, "total_tokens": 6},
+                }
+            )
+        return _json_response(
+            {
+                "id": "neon-1",
+                "model": "qwen35-122b-a10b",
+                "choices": [{"message": {"role": "assistant", "content": "neon-ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            }
+        )
+
+    with patch("hull_core.llm.transport.vet_api_base", return_value=neon_base):
+        resp = await acompletion(
+            model="neon/qwen35-122b-a10b",
+            messages=[{"role": "user", "content": "hello"}],
+            zdr=False,
+            transport=httpx.MockTransport(ok_handler),
+        )
+        assert isinstance(resp, CompletionResponse)
+        assert resp.choices[0].message.content == "neon-ok"
+        assert resp.usage_metrics.zdr_enforced is False
+
+        req = seen_requests[0]
+        assert str(req.url) == f"{neon_base}/chat/completions"
+        assert req.headers["authorization"] == "Bearer neon-secret-key"
+        assert not any(k.lower().startswith("cf-aig-") for k in req.headers)
+        body = json.loads(req.content)
+        assert body["model"] == "qwen35-122b-a10b"
+        assert "provider" not in body
+
+        # Explicit provider="neon" with neon_zdr_verified=True on /embeddings
+        emb = await aembedding(
+            model="qwen3-embedding-0-6b",
+            provider="neon",
+            input=["embed me"],
+            zdr=True,
+            neon_zdr_verified=True,
+            transport=httpx.MockTransport(ok_handler),
+        )
+        assert isinstance(emb, EmbeddingResponse)
+        assert emb.data[0].embedding == [0.25, 0.75]
+        assert emb.usage_metrics.zdr_enforced is True
+        emb_req = seen_requests[1]
+        assert str(emb_req.url) == f"{neon_base}/embeddings"
+        assert not any(k.lower().startswith("cf-aig-") for k in emb_req.headers)
+        emb_body = json.loads(emb_req.content)
+        assert emb_body["model"] == "qwen3-embedding-0-6b"
+        assert "provider" not in emb_body
+
+        # Neon 502 MUST NEVER fall back to openrouter.ai with the Neon key!
+        attempted_hosts: list[str] = []
+
+        def fail_502(request: httpx.Request) -> httpx.Response:
+            attempted_hosts.append(request.url.host)
+            return httpx.Response(502, text="neon upstream down")
+
+        breaker = GatewayCircuitBreaker(failure_threshold=1, recovery_timeout=60.0)
+        with pytest.raises(TransportHTTPError, match="returned 502"):
+            await acompletion(
+                model="neon/glm-5-3-flash",
+                messages=[{"role": "user", "content": "hi"}],
+                zdr=False,
+                circuit_breaker=breaker,
+                gateway_fallback=True,
+                transport=httpx.MockTransport(fail_502),
+            )
+        assert attempted_hosts == ["ai-gateway.neon.tech"]
+        assert breaker.is_open() is False
+
+
+def test_neon_zdr_fail_closed_and_missing_base_url(monkeypatch: pytest.MonkeyPatch):
+    for var in ("HULL_NEON_AI_GATEWAY_BASE_URL", "NEON_AI_GATEWAY_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Missing Neon base URL must fail closed instead of falling back to openrouter.ai
+    with pytest.raises(ValueError, match="NEON_AI_GATEWAY_BASE_URL"):
+        completion(
+            model="neon/qwen35-122b-a10b",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="neon-k",
+            zdr=False,
+        )
+
+    neon_base = "https://ai-gateway.neon.tech/v1"
+    with patch("hull_core.llm.transport.vet_api_base", return_value=neon_base):
+        # zdr=True without neon_zdr_verified=True MUST fail closed
+        with pytest.raises(ZDRUnavailableError, match="Neon gateway ZDR is not verified"):
+            completion(
+                model="neon/qwen35-122b-a10b",
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="neon-k",
+                api_base=neon_base,
+                zdr=True,
+            )
+
+        # zdr=True + neon_zdr_verified=True succeeds without OpenRouter provider payload
+        seen: list[dict[str, object]] = []
+
+        def capture(request: httpx.Request) -> httpx.Response:
+            seen.append(json.loads(request.content))
+            return _json_response({"choices": [{"message": {"content": "verified-ok"}}]})
+
+        resp = completion(
+            model="neon/qwen35-122b-a10b",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="neon-k",
+            api_base=neon_base,
+            zdr=True,
+            neon_zdr_verified=True,
+            transport=httpx.MockTransport(capture),
+        )
+        assert isinstance(resp, CompletionResponse)
+        assert resp.usage_metrics.zdr_enforced is True
+        assert "provider" not in seen[0]
+
+
+def test_non_openrouter_custom_typesafe_base_omits_openrouter_zdr_payload():
+    custom_base = "https://api.typesafe.example.com/v1"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _json_response({"answers": {"q1": "yes"}, "usage": {"prompt_tokens": 5}})
+
+    with patch("hull_core.llm.transport.vet_api_base", return_value=custom_base):
+        resp = systemone(
+            model="typesafe/jev-1.13",
+            state="ok",
+            questions=[{"id": "q1"}],
+            api_key="ts-key",
+            api_base=custom_base,
+            zdr=True,
+            transport=httpx.MockTransport(handler),
+        )
+    assert resp.answers == {"q1": "yes"}
+    assert not any(k.lower().startswith("cf-aig-") for k in seen[0].headers)
+    assert "provider" not in json.loads(seen[0].content)

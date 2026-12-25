@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,13 +28,15 @@ from hull_core.model_selection.tasks import Constraints, TaskProfile
 logger = logging.getLogger(__name__)
 
 _COST_UNKNOWN = math.inf
+DEFAULT_CREDIT_CASH_MULTIPLIER = 0.01
 
 
 @dataclass
 class ModelCandidate:
-    """An OR-routable model after join + normalize + pareto."""
+    """A routable model candidate after join + normalize + pareto."""
 
-    or_slug: str  # OR catalog id — every candidate is OR-servable (2026-10-08 directive)
+    or_slug: str  # primary catalog route id (OpenRouter id, neon/<id>, or local model id)
+    provider: str = "openrouter"
     name: str = ""
     hf_id: str | None = None
     litellm_id: str | None = None
@@ -44,6 +47,7 @@ class ModelCandidate:
     quality: float = 0.0  # blended 0-100
     quality_ci: float | None = None
     cost_1m_blended: float | None = None  # USD / 1M tokens per task token_mix; None = unknown cost
+    effective_cash_cost_1m: float | None = None  # credit-weighted out-of-pocket USD / 1M tokens
     context: int = 0
     modalities: tuple[str, ...] = ()
     supported_parameters: tuple[str, ...] = ()
@@ -58,7 +62,7 @@ class ModelCandidate:
 
     @property
     def openrouter_slug(self) -> str:
-        """Primary routing key on OpenRouter."""
+        """Primary routing key (OpenRouter slug or provider-qualified route id)."""
         return self.or_slug
 
 
@@ -330,32 +334,51 @@ def join_sources(
     nothing are REPORTED via ``status_out[source]["unmatched_names"]``, never
     guessed.
     """
-    alias_index = _alias_index(or_records)
-    part_index = _part_index(or_records)
-    join_idx = _JoinIndexes(or_records)
+    primary_records: dict[str, SourceRecord] = {}
+    secondary_records: dict[str, SourceRecord] = {}
     candidates: dict[str, ModelCandidate] = {}
+    canonical_siblings: dict[str, list[str]] = {}
     for slug, rec in or_records.items():
         row = rec.raw
+        provider = str(row.get("provider") or "openrouter")
+        if provider == "openrouter":
+            primary_records[slug] = rec
+        else:
+            secondary_records[slug] = rec
         modality = str(row.get("architecture", {}).get("modality") or "")
         inputs = tuple(m.strip() for m in modality.split("->")[0].split("+") if m.strip())
         zdr_flag = (
             row.get("_or_zdr_available") if isinstance(row.get("_or_zdr_available"), bool) else row.get("zdr_available")
         )
+        canonical = row.get("canonical_slug")
         candidates[slug] = ModelCandidate(
             or_slug=slug,
+            provider=provider,
             name=rec.name,
             hf_id=row.get("hugging_face_id"),
             litellm_id=None,
-            canonical_slug=row.get("canonical_slug"),
+            canonical_slug=canonical,
             context=int(row.get("context_length") or 0),
             modalities=inputs,
             supported_parameters=tuple(row.get("supported_parameters") or ()),
             zdr_available=zdr_flag if isinstance(zdr_flag, bool) else None,
             raw=row,
         )
+        for group_key in (canonical, slug if provider == "openrouter" else None):
+            if isinstance(group_key, str) and group_key:
+                group = canonical_siblings.setdefault(group_key, [])
+                if slug not in group:
+                    group.append(slug)
+
+    alias_index = _alias_index(primary_records)
+    part_index = _part_index(primary_records)
+    join_idx = _JoinIndexes(primary_records)
+    sec_alias_index = _alias_index(secondary_records) if secondary_records else {}
+    sec_part_index = _part_index(secondary_records) if secondary_records else {}
+    sec_join_idx = _JoinIndexes(secondary_records) if secondary_records else None
 
     for source_name, records in source_records.items():
-        if source_name == "openrouter_models":
+        if source_name in ("openrouter_models", "neon_gateway_models", "fastretrieval_local"):
             continue
         # boards-v2 (2026-10-09): explicit versioned name->or_slug mappings
         # win over the ladder; a mapped slug missing from the catalog is
@@ -365,22 +388,45 @@ def join_sources(
         unmatched: list[str] = []
         for rec in records.values():
             mapped = alias_map.get(rec.key) or (alias_map.get(slugify(rec.name)) if rec.name else None)
+            target_slugs: list[str] = []
             if mapped is not None:
-                slug = mapped if mapped in or_records else None
+                if mapped in candidates:
+                    target_slugs.append(mapped)
+                for sib in canonical_siblings.get(mapped, ()):
+                    if sib not in target_slugs:
+                        target_slugs.append(sib)
             else:
                 slug = _match_key(rec, alias_index, part_index, join_idx)
-            if slug is None:
+                if slug is not None:
+                    target_slugs.append(slug)
+                    cand_obj = candidates[slug]
+                    for key in (slug, cand_obj.canonical_slug):
+                        if key:
+                            for sib in canonical_siblings.get(key, ()):
+                                if sib not in target_slugs and candidates[sib].provider != cand_obj.provider:
+                                    target_slugs.append(sib)
+                elif sec_join_idx is not None:
+                    sec_slug = _match_key(rec, sec_alias_index, sec_part_index, sec_join_idx)
+                    if sec_slug is not None:
+                        target_slugs.append(sec_slug)
+                        sec_cand = candidates[sec_slug]
+                        if sec_cand.canonical_slug:
+                            for sib in canonical_siblings.get(sec_cand.canonical_slug, ()):
+                                if sib not in target_slugs and candidates[sib].provider != sec_cand.provider:
+                                    target_slugs.append(sib)
+            if not target_slugs:
                 if source_name in BOARD_ALIASES:  # declared boards report, empty map included
                     unmatched.append(rec.name or rec.key)
                 continue
             matched += 1
-            cand = candidates[slug]
-            if rec.score is not None:
-                cand.scores[source_name] = rec.score
-            if rec.score_ci is not None:
-                cand.score_cis[source_name] = rec.score_ci
-            if rec.board_version:
-                cand.board_versions[source_name] = rec.board_version
+            for target in target_slugs:
+                cand = candidates[target]
+                if rec.score is not None:
+                    cand.scores[source_name] = rec.score
+                if rec.score_ci is not None:
+                    cand.score_cis[source_name] = rec.score_ci
+                if rec.board_version:
+                    cand.board_versions[source_name] = rec.board_version
         if status_out is not None:
             # Self-monitoring: ``row_count=214 matched_count=0`` exposes a broken
             # join instead of silently falling back to catalog-embedded scores.
@@ -560,6 +606,46 @@ def blended_cost_1m(cand: ModelCandidate, task: TaskProfile) -> float | None:
     return blended
 
 
+def effective_cash_cost_1m(
+    cand: ModelCandidate,
+    provider_credits: Mapping[str, Mapping[str, Any]] | None = None,
+) -> float | None:
+    """Out-of-pocket cash cost (USD/1M tokens) discounted by active provider credits.
+
+    When ``provider_credits`` has an entry for ``cand.provider`` whose
+    ``credit_usd`` strictly exceeds ``min_reserve_usd`` (default ``0.0``),
+    the cash cost is scaled by ``cash_multiplier`` / ``discount_factor``
+    (default ``0.01``, i.e. 99% credit discount). Keeping a small positive
+    multiplier preserves relative price ordering among models inside the same
+    credited provider while letting credited routes outrank cash-burning
+    providers. When ``credit_usd <= min_reserve_usd``, the full list cost
+    ``cand.cost_1m_blended`` is returned unchanged (auto-revert).
+    """
+    if cand.cost_1m_blended is None:
+        return None
+    if not provider_credits:
+        return cand.cost_1m_blended
+    entry = provider_credits.get(cand.provider)
+    if not isinstance(entry, Mapping):
+        return cand.cost_1m_blended
+    try:
+        credit_usd = float(entry.get("credit_usd", 0.0))
+        min_reserve_usd = float(entry.get("min_reserve_usd", 0.0))
+    except (TypeError, ValueError):
+        return cand.cost_1m_blended
+    if credit_usd <= min_reserve_usd:
+        return cand.cost_1m_blended
+    raw_mult = entry.get("cash_multiplier")
+    if raw_mult is None:
+        raw_mult = entry.get("discount_factor", DEFAULT_CREDIT_CASH_MULTIPLIER)
+    try:
+        multiplier = float(raw_mult)
+    except (TypeError, ValueError):
+        multiplier = DEFAULT_CREDIT_CASH_MULTIPLIER
+    multiplier = min(max(multiplier, 0.0), 1.0)
+    return cand.cost_1m_blended * multiplier
+
+
 def passes_constraints(cand: ModelCandidate, constraints: Constraints) -> bool:
     """Hard prefilter before pareto. ZDR fail-closed (unknown = drop); uptime
     only filters when data exists (before ``enrich_uptime`` nothing drops)."""
@@ -582,9 +668,11 @@ def passes_constraints(cand: ModelCandidate, constraints: Constraints) -> bool:
         return False
     if constraints.max_cost_1m is None:
         return True
-    return cand.cost_1m_blended is not None and cand.cost_1m_blended <= constraints.max_cost_1m
+    cost = cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else cand.cost_1m_blended
+    return cost is not None and cost <= constraints.max_cost_1m
 
 
 def effective_cost(cand: ModelCandidate) -> float:
-    """Sort/compare helper: ``None`` (unknown) cost behaves as +inf."""
-    return cand.cost_1m_blended if cand.cost_1m_blended is not None else _COST_UNKNOWN
+    """Sort/compare helper: prefers ``effective_cash_cost_1m`` when set; ``None`` behaves as +inf."""
+    cost = cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else cand.cost_1m_blended
+    return cost if cost is not None else _COST_UNKNOWN

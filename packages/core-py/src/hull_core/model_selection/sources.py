@@ -31,7 +31,10 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import httpx
+
 from hull_core.http import get_ssrf_safe_sync_client
+from hull_core.model_selection.board_aliases import NEON_MODEL_ALIASES
 from hull_core.model_selection.mteb_tasks import task_family
 
 logger = logging.getLogger(__name__)
@@ -116,6 +119,11 @@ S1MB_URL = "https://hotchpotch-s1mb-leaderboard.hf.space/api/display"
 SYSTEM_ONE_BENCH_URL = "https://systemonebench.dev/results.json"
 SYSTEM_ONE_BENCH_META_URL = "https://systemonebench.dev/meta.json"
 RTEB_HOLDOUT_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28beta%29/scores"
+RTEB_HOLDOUT_FALLBACK_URLS: tuple[str, ...] = (
+    RTEB_HOLDOUT_URL,
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB/scores",
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28v1%29/scores",
+)
 MTEB_V2_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/MTEB%28Multilingual%2C%20v2%29/scores"
 VIDORE_V3_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/ViDoRe%28v3%29/scores"
 MTEB_V2_CROSSENCODER_URL = (
@@ -212,6 +220,7 @@ class SourceStatus:
     # Verbatim credit line for licensed datasets (OR usage is CC BY 4.0).
     attribution: str | None = None
     requires_golden_set_confirmation: bool = False
+    optional: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"status": self.status, "fetched_at": self.fetched_at, "row_count": self.row_count}
@@ -223,6 +232,8 @@ class SourceStatus:
             out["attribution"] = self.attribution
         if self.requires_golden_set_confirmation:
             out["requires_golden_set_confirmation"] = True
+        if self.optional:
+            out["optional"] = True
         return out
 
 
@@ -477,6 +488,148 @@ class OpenRouterModelsSource(_BaseSource):
                 for slug, rec in records.items():
                     rec.raw["_or_zdr_available"] = slug in zdr_slugs
         return records
+
+
+class NeonGatewayModelsSource(_BaseSource):
+    """Optional multi-provider catalog backbone: ``GET {NEON_AI_GATEWAY_BASE_URL}/models``.
+
+    Normalizes hyphenated Neon gateway slugs (e.g. ``qwen35-122b-a10b``,
+    ``glm-5-3-flash``, ``deepseek-v4-1-flash-1214-fast``, ``llama-4-maverick``,
+    ``qwen3-embedding-0-6b``) to canonical OpenRouter-compatible slugs via
+    :data:`hull_core.model_selection.board_aliases.NEON_MODEL_ALIASES` so
+    public leaderboard scores join cleanly onto Neon routes.
+    """
+
+    name = "neon_gateway_models"
+    ttl_seconds = DAY
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        env_prefix: str = "HULL_",
+    ) -> None:
+        super().__init__()
+        self._api_key = api_key
+        self._base_url = base_url
+        self._env_prefix = env_prefix
+
+    def _resolve_base_url(self) -> str:
+        if self._base_url:
+            return self._base_url.rstrip("/")
+        prefixes = (self._env_prefix, "") if self._env_prefix else ("",)
+        for pfx in prefixes:
+            val = os.environ.get(f"{pfx}NEON_AI_GATEWAY_BASE_URL")
+            if val:
+                return val.rstrip("/")
+        return ""
+
+    def _resolve_api_key(self) -> str:
+        if self._api_key is not None:
+            return self._api_key
+        prefixes = (self._env_prefix, "") if self._env_prefix else ("",)
+        for pfx in prefixes:
+            val = os.environ.get(f"{pfx}NEON_AI_GATEWAY_API_KEY")
+            if val:
+                return val
+        return ""
+
+    def is_configured(self) -> bool:
+        return bool(self._resolve_base_url())
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        base_url = self._resolve_base_url()
+        if not base_url:
+            self.missing_reason = "neon_gateway_not_configured"
+            return {}
+        api_key = self._resolve_api_key()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        data = _get_json(f"{base_url}/models", headers=headers)
+        rows = data.get("data") if isinstance(data, dict) else data
+        records: dict[str, SourceRecord] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            raw_id = str(row.get("id") or "").strip()
+            if not raw_id:
+                continue
+            bare_id = raw_id.removeprefix("neon/").removeprefix("neon:")
+            neon_slug = f"neon/{bare_id}"
+            canonical = (
+                row.get("canonical_slug") or NEON_MODEL_ALIASES.get(bare_id) or NEON_MODEL_ALIASES.get(slugify(bare_id))
+            )
+            norm = dict(row)
+            norm["id"] = neon_slug
+            norm["provider"] = "neon"
+            norm["neon_model_id"] = bare_id
+            if canonical:
+                norm["canonical_slug"] = canonical
+            norm.setdefault("name", row.get("name") or bare_id)
+            norm["context_length"] = int(row.get("context_length") or row.get("max_context_length") or 128_000)
+            is_embed = "embed" in bare_id.lower()
+            if "architecture" not in norm:
+                norm["architecture"] = {"modality": "text->embeddings" if is_embed else "text->text"}
+            norm.setdefault("_or_segments", ["embeddings"] if is_embed else ["text"])
+            norm.setdefault(
+                "supported_parameters", list(row.get("supported_parameters") or ["tools", "structured_outputs"])
+            )
+            pricing = norm.get("pricing")
+            if isinstance(pricing, dict):
+                p_copy = dict(pricing)
+                if "prompt" not in p_copy and "prompt_per_1m" in p_copy:
+                    p_in = _float(p_copy.get("prompt_per_1m"))
+                    if p_in is not None:
+                        p_copy["prompt"] = str(p_in / 1e6)
+                if "completion" not in p_copy and "completion_per_1m" in p_copy:
+                    p_out = _float(p_copy.get("completion_per_1m"))
+                    if p_out is not None:
+                        p_copy["completion"] = str(p_out / 1e6)
+                norm["pricing"] = p_copy
+            if "_or_zdr_available" not in norm and "zdr_available" not in norm:
+                norm["zdr_available"] = bool(row.get("zdr_verified", False))
+            records[neon_slug] = SourceRecord(key=neon_slug, name=str(norm["name"]), raw=norm)
+        return records
+
+
+class FastRetrievalLocalSource(_BaseSource):
+    """Local ONNX fastretrieval embedding & reranker catalog (zero-cost, inherently ZDR)."""
+
+    name = "fastretrieval_local"
+    ttl_seconds = WEEK
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        entries: tuple[dict[str, Any], ...] = (
+            {
+                "id": "n24q02m/Qwen3-Embedding-0.6B-ONNX",
+                "name": "Qwen3-Embedding-0.6B-ONNX (local)",
+                "provider": "local",
+                "canonical_slug": "qwen/qwen3-embedding-0.6b",
+                "hugging_face_id": "Qwen/Qwen3-Embedding-0.6B",
+                "context_length": 32_768,
+                "architecture": {"modality": "text->embeddings"},
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": [],
+                "zdr_available": True,
+                "_or_segments": ["embeddings"],
+            },
+            {
+                "id": "n24q02m/Qwen3-Reranker-0.6B-ONNX-YesNo",
+                "name": "Qwen3-Reranker-0.6B-ONNX-YesNo (local)",
+                "provider": "local",
+                "canonical_slug": "qwen/qwen3-reranker-0.6b",
+                "hugging_face_id": "Qwen/Qwen3-Reranker-0.6B",
+                "context_length": 32_768,
+                "architecture": {"modality": "text->rerank"},
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": [],
+                "zdr_available": True,
+                "_or_segments": ["rerank"],
+            },
+        )
+        return {
+            str(row["id"]): SourceRecord(key=str(row["id"]), name=str(row["name"]), raw=dict(row)) for row in entries
+        }
 
 
 class ArtificialAnalysisSource(_BaseSource):
@@ -1663,10 +1816,15 @@ def _parse_aa_decision_index_v2_1(data: Any) -> dict[str, SourceRecord]:
 
 
 class AaDecisionIndexV21Source(_BaseSource):
-    """Artificial Analysis Decision Index v2.1 (11/2026 decision leaderboard)."""
+    """Artificial Analysis Decision Index v2.1 (11/2026 decision leaderboard).
+
+    Marked optional when a free-tier ``AA_API_KEY`` is used (the decision index
+    endpoint may return 401/403/404 on free plans).
+    """
 
     name = "aa_decision_index_v2_1"
     ttl_seconds = DAY
+    optional_on_free_key = True
 
     def __init__(self, api_key: str | None = None) -> None:
         super().__init__()
@@ -1677,7 +1835,18 @@ class AaDecisionIndexV21Source(_BaseSource):
         if not api_key:
             self.missing_reason = "aa_api_key_required"
             return {}
-        data = _get_json(AA_DECISION_INDEX_V21_URL, headers={"x-api-key": api_key})
+        try:
+            data = _get_json(AA_DECISION_INDEX_V21_URL, headers={"x-api-key": api_key})
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 0
+            if status_code in (401, 403, 404):
+                self.missing_reason = "aa_decision_index_optional_on_free_key"
+                logger.info(
+                    "model_selection: aa_decision_index_v2_1 unavailable on free key (HTTP %d); treating as optional",
+                    status_code,
+                )
+                return {}
+            raise
         records = _parse_aa_decision_index_v2_1(data)
         if not records:
             self.missing_reason = "aa_decision_index_empty"
@@ -1928,13 +2097,33 @@ def _parse_rteb_holdout_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class RtebHoldoutSource(_BaseSource):
-    """RTEB(beta) embedding leaderboard via ``mteb-leaderboard-backend.hf.space``."""
+    """RTEB embedding leaderboard via ``mteb-leaderboard-backend.hf.space``.
+
+    Falls back across known benchmark URL variants when ``RTEB(beta)`` returns
+    HTTP 404, and degrades gracefully with ``rteb_holdout_404_not_found`` if
+    every candidate URL returns 404.
+    """
 
     name = "rteb_holdout"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_rteb_holdout_json(_get_json(RTEB_HOLDOUT_URL))
+        saw_404 = False
+        for url in RTEB_HOLDOUT_FALLBACK_URLS:
+            try:
+                data = _get_json(url)
+            except httpx.HTTPStatusError as exc:
+                if exc.response is not None and exc.response.status_code == 404:
+                    saw_404 = True
+                    logger.info("model_selection rteb_holdout 404 at %s; trying fallback URL", url)
+                    continue
+                raise
+            parsed = _parse_rteb_holdout_json(data)
+            if parsed:
+                return parsed
+        if saw_404:
+            self.missing_reason = "rteb_holdout_404_not_found"
+        return {}
 
 
 def _parse_mteb_v2_json(data: Any) -> dict[str, SourceRecord]:
@@ -2821,6 +3010,8 @@ def fetch_endpoint_stats(or_slug: str) -> dict[str, Any]:
 # plugin sources via ``candidates(..., sources={...})`` overrides.
 SOURCE_REGISTRY: dict[str, Source] = {
     "openrouter_models": OpenRouterModelsSource(),
+    "neon_gateway_models": NeonGatewayModelsSource(),
+    "fastretrieval_local": FastRetrievalLocalSource(),
     "artificial_analysis": ArtificialAnalysisSource(),
     "arena": ArenaSource(),
     "ugi": UGISource(),

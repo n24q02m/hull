@@ -37,9 +37,13 @@ def _dominates(a: ModelCandidate, b: ModelCandidate) -> bool:
     return a.quality > b.quality + tol or effective_cost(a) < effective_cost(b)
 
 
+def _known_cost(cand: ModelCandidate) -> float | None:
+    return cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else cand.cost_1m_blended
+
+
 def frontier(candidates: list[ModelCandidate]) -> list[ModelCandidate]:
-    """Non-dominated set among cost-known candidates, sorted by cost ascending."""
-    known = [c for c in candidates if c.cost_1m_blended is not None]
+    """Non-dominated set among cost-known candidates, sorted by effective cost ascending."""
+    known = [c for c in candidates if _known_cost(c) is not None]
     result = []
     for c in known:
         for other in known:
@@ -47,7 +51,7 @@ def frontier(candidates: list[ModelCandidate]) -> list[ModelCandidate]:
                 break
         else:
             result.append(c)
-    return sorted(result, key=lambda c: (c.cost_1m_blended, -c.quality))
+    return sorted(result, key=lambda c: (effective_cost(c), -c.quality))
 
 
 def assign_pareto_ranks(candidates: list[ModelCandidate]) -> None:
@@ -107,10 +111,15 @@ def quadrants(candidates: list[ModelCandidate]) -> dict[str, list[ModelCandidate
 
 def _rank_q_over_cost(cands: list[ModelCandidate]) -> list[ModelCandidate]:
     """Rank by q/c, tiebreak on OR task-spend share."""
+
+    def _ratio(c: ModelCandidate) -> float:
+        cost = _known_cost(c)
+        return c.quality / cost if cost is not None and cost > 0 else math.inf
+
     return sorted(
         cands,
         key=lambda c: (
-            -(c.quality / c.cost_1m_blended if c.cost_1m_blended is not None and c.cost_1m_blended > 0 else math.inf),
+            -_ratio(c),
             -(c.or_task_spend_share or 0.0),
         ),
     )
@@ -121,10 +130,10 @@ def pick(candidates: list[ModelCandidate], strategy: Strategy = "knee") -> Model
     if not candidates:
         return None
     if strategy == "cheapest":
-        known = [c for c in candidates if c.cost_1m_blended is not None]
+        known = [c for c in candidates if _known_cost(c) is not None]
         if not known:
             return None
-        return min(known, key=lambda c: (c.cost_1m_blended, -c.quality))
+        return min(known, key=lambda c: (effective_cost(c), -c.quality))
     front = frontier(candidates)
     if not front:
         return None

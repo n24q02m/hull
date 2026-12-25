@@ -8,6 +8,7 @@ pass-through, circuit breaker fallback, and ``/v1/systemone`` support.
 from __future__ import annotations
 
 from hull_core.llm.transport import (
+    CF_AI_GATEWAY_HOST,
     OPENROUTER_API_BASE,
     SYSTEMONE_PATH,
     AsyncCompletionStream,
@@ -37,6 +38,7 @@ from hull_core.llm.transport import (
 )
 
 __all__ = [
+    "CF_AI_GATEWAY_HOST",
     "OPENROUTER_API_BASE",
     "SYSTEMONE_PATH",
     "AsyncCompletionStream",

@@ -137,3 +137,14 @@ BOARD_ALIASES: dict[str, dict[str, str]] = {
 # Unmatched-name reports are capped so a fully renamed board cannot bloat the
 # snapshot; the count of the remainder is recorded alongside.
 UNMATCHED_REPORT_LIMIT = 40
+
+# Explicit Neon AI Gateway hyphenated model slug -> canonical OpenRouter-compatible
+# model slug mapping so leaderboard scores join onto Neon gateway routes without
+# losing precision to hyphen/dot differences.
+NEON_MODEL_ALIASES: dict[str, str] = {
+    "qwen35-122b-a10b": "qwen/qwen3.5-122b-a10b",
+    "glm-5-3-flash": "z-ai/glm-5.3-flash",
+    "deepseek-v4-1-flash-1214-fast": "deepseek/deepseek-v4.1-flash",
+    "llama-4-maverick": "meta-llama/llama-4-maverick",
+    "qwen3-embedding-0-6b": "qwen/qwen3-embedding-0.6b",
+}

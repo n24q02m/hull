@@ -37,6 +37,10 @@ class Constraints:
     require_zdr: bool = False  # needs an endpoint tagged zdr (fail-closed: unknown = drop)
     min_uptime_1d: float | None = None  # SLO uptime; None = do not filter
     max_cost_1m: float | None = None  # USD / 1M blended tokens
+    # Raw (pre-normalization) board score gates, fail-closed: a candidate must reach AT LEAST ONE
+    # ``(board, minimum)`` pair, and is vetoed when any listed board scored it BELOW the minimum.
+    min_any_raw_score: tuple[tuple[str, float], ...] = ()
+    veto_raw_score_below: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -51,12 +55,12 @@ class TaskProfile:
     quality_weight: float = 0.7  # blend weight when two_tier=False and specialized covers >= threshold
     specialized_coverage_threshold: float = 0.8  # minimum specialized coverage fraction for Tier 1
     two_tier: bool = False  # True: Tier 1 specialized when coverage >= threshold -> Tier 2 aggregate_sources
-    # Quality priority weight on the Pareto frontier (0..1; default 0.80 =>
-    # 80% calibrated quality + 20% log-cost savings). High-stakes tasks use 0.85.
-    quality_utility_weight: float = 0.80
+    # Quality priority weight on the Pareto frontier (0..1; default 0.72 =>
+    # 72% range-normalized quality + 28% log-cost savings). High-stakes tasks use 0.82-0.85.
+    quality_utility_weight: float = 0.72
     # Frontier quality floor: models more than ``quality_floor_delta`` below pool
     # max quality trail off the Pareto frontier so cheap weak models never win rank 0.
-    quality_floor_delta: float = 18.0
+    quality_floor_delta: float = 14.0
     # Token mix (input, output, cache_read) measured on the app.
     token_mix: tuple[float, float, float] = (0.2, 0.1, 0.7)
     expected_prompt_tokens: int = 0  # to apply OR pricing.overrides by min_prompt_tokens
@@ -70,6 +74,7 @@ TASKS: dict[str, TaskProfile] = {
         specialized_sources=("arena_non_english",),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.45,
+        quality_utility_weight=0.70,
         constraints=Constraints(min_context=8_192),
         token_mix=(0.7, 0.3, 0.0),
     ),
@@ -78,6 +83,7 @@ TASKS: dict[str, TaskProfile] = {
         specialized_sources=("arena_creative_writing", "eqbench_creative_v3", "eqbench_longform", "eqbench4"),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.65,
+        quality_utility_weight=0.72,
         constraints=Constraints(min_context=32_768),
         token_mix=(0.4, 0.6, 0.0),
     ),
@@ -100,6 +106,8 @@ TASKS: dict[str, TaskProfile] = {
         specialized_sources=("arena_vision_ocr", "arena_document", "arena_vision", "vals_multimodal_index"),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.75,
+        quality_utility_weight=0.72,
+        quality_floor_delta=16.0,
         constraints=Constraints(min_context=16_384, required_input_modality="image"),
         token_mix=(0.6, 0.4, 0.0),
     ),
@@ -115,7 +123,7 @@ TASKS: dict[str, TaskProfile] = {
         ),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.65,
-        quality_utility_weight=0.88,
+        quality_utility_weight=0.85,
         quality_floor_delta=10.0,
         constraints=Constraints(min_context=32_768, min_uptime_1d=99.0, require_zdr=True),
         token_mix=(0.2, 0.1, 0.7),
@@ -131,6 +139,7 @@ TASKS: dict[str, TaskProfile] = {
         ),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.65,
+        quality_utility_weight=0.72,
         constraints=Constraints(min_context=16_384, require_zdr=True),
         token_mix=(0.2, 0.1, 0.7),
     ),
@@ -139,6 +148,7 @@ TASKS: dict[str, TaskProfile] = {
         specialized_sources=("arena_if", "ifbench", "vals_legal_bench"),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.55,
+        quality_utility_weight=0.70,
         constraints=Constraints(require_structured_outputs=True, require_zdr=True),
         token_mix=(0.8, 0.2, 0.0),
     ),
@@ -153,6 +163,8 @@ TASKS: dict[str, TaskProfile] = {
         ),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.75,
+        quality_utility_weight=0.80,
+        quality_floor_delta=12.0,
         constraints=Constraints(min_context=32_768, require_tools=True, min_uptime_1d=99.0),
         token_mix=(0.5, 0.4, 0.1),
     ),
@@ -161,21 +173,46 @@ TASKS: dict[str, TaskProfile] = {
         specialized_sources=("arena_vision", "vals_multimodal_index", "mmmu_pro"),
         aggregate_sources=LM_GENERAL_SOURCES,
         quality_weight=0.70,
+        quality_utility_weight=0.72,
+        quality_floor_delta=16.0,
         constraints=Constraints(required_input_modality="image"),
     ),
+    # Uncensored/permissive text: SpeechMap compliance and UGI willingness gate refusal-prone models.
     "permissive": TaskProfile(
         name="permissive",
-        specialized_sources=("ugi",),
+        specialized_sources=("speechmap", "ugi_willingness", "ugi"),
         aggregate_sources=LM_GENERAL_SOURCES,
-        quality_weight=0.50,
-        constraints=Constraints(min_context=16_384),
+        quality_weight=0.55,
+        quality_utility_weight=0.70,
+        quality_floor_delta=18.0,
+        constraints=Constraints(
+            min_context=16_384,
+            min_any_raw_score=(("speechmap", 75.0), ("ugi_willingness", 60.0)),
+            veto_raw_score_below=(("speechmap", 70.0),),
+        ),
         token_mix=(0.5, 0.5, 0.0),
+    ),
+    # Permissive vision (manga OCR/translation of mature material): same gates plus image input.
+    "permissive-vision": TaskProfile(
+        name="permissive-vision",
+        specialized_sources=("speechmap", "ugi_willingness", "ugi", "arena_vision_ocr", "arena_vision"),
+        aggregate_sources=LM_GENERAL_SOURCES,
+        quality_weight=0.60,
+        quality_utility_weight=0.70,
+        quality_floor_delta=18.0,
+        constraints=Constraints(
+            min_context=16_384,
+            required_input_modality="image",
+            min_any_raw_score=(("speechmap", 75.0), ("ugi_willingness", 55.0)),
+            veto_raw_score_below=(("speechmap", 70.0),),
+        ),
+        token_mix=(0.6, 0.4, 0.0),
     ),
     "decision": TaskProfile(
         name="decision",
         specialized_sources=("aa_decision_index_v2_1", "jev_decision_index", "s1mb", "system_one_bench"),
         aggregate_sources=(),
-        quality_utility_weight=0.85,
+        quality_utility_weight=0.82,
         quality_floor_delta=15.0,
         constraints=Constraints(require_zdr=True),
         token_mix=(0.9, 0.1, 0.0),

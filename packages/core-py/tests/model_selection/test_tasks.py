@@ -14,6 +14,7 @@ def test_required_profiles_present():
         "translation",
         "story-gen",
         "permissive",
+        "permissive-vision",
         "vision",
         "embedding",
         "rerank",
@@ -110,6 +111,7 @@ def test_lm_profiles_use_late_2026_lm_general_and_drop_stale_boards():
         "agentic",
         "vision",
         "permissive",
+        "permissive-vision",
     ):
         p = get_task(name)
         assert p.aggregate_sources == LM_GENERAL_SOURCES, name

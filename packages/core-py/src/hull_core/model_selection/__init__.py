@@ -54,6 +54,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -65,6 +66,7 @@ from hull_core.model_selection.normalize import (
     blended_cost_1m,
     compute_task_costs,
     effective_cash_cost_1m,
+    effective_cost,
     join_sources,
     minmax_normalize,
     passes_constraints,
@@ -107,12 +109,14 @@ __all__ = [
     "SourceRecord",
     "SourceStatus",
     "TaskProfile",
+    "TierSelection",
     "candidates",
     "compute_task_costs",
     "effective_cash_cost_1m",
     "enrich_uptime",
     "get_task",
     "pick",
+    "select_tiers",
 ]
 
 
@@ -550,5 +554,46 @@ def enrich_uptime(cands: list[ModelCandidate], *, limit: int = 20) -> list[Model
         if not stats:
             continue
         cand.uptime_1d = stats.get("uptime_1d")
-        cand.zdr_available = stats.get("zdr_available")
+        # The /endpoints/zdr catalog is authoritative for a positive flag; the per-model
+        # endpoints payload only upgrades unknown values (never downgrades a confirmed True).
+        if stats.get("zdr_available") is True or cand.zdr_available is None:
+            cand.zdr_available = stats.get("zdr_available")
     return cands
+
+
+@dataclass(frozen=True)
+class TierSelection:
+    """Per-task tier picks derived from a ranked candidate list."""
+
+    primary: ModelCandidate | None = None
+    economy: ModelCandidate | None = None
+    high_tier: ModelCandidate | None = None
+    fallback: list[ModelCandidate] = field(default_factory=list)
+
+
+def select_tiers(cands: list[ModelCandidate], *, require_zdr: bool = False) -> TierSelection:
+    """Pick primary/economy/high_tier/fallback from ``candidates()`` output.
+
+    ``primary`` is the best utility (cost-optimal) frontier member, ``economy`` the
+    cheapest, ``high_tier`` the highest quality, ``fallback`` up to two others. The pool is
+    the ranked frontier (``pareto_rank`` set), restricted to confirmed-ZDR models when
+    ``require_zdr``; when no frontier member qualifies it falls back to any cost-known
+    candidate with the same ZDR restriction.
+    """
+
+    def _ok(c: ModelCandidate) -> bool:
+        return not require_zdr or c.zdr_available is True
+
+    pool = [c for c in cands if c.pareto_rank is not None and _ok(c)]
+    pool.sort(key=lambda c: c.pareto_rank if c.pareto_rank is not None else 0)
+    if not pool:
+        pool = [c for c in cands if effective_cost(c) != math.inf and _ok(c)]
+    if not pool:
+        return TierSelection()
+    primary = pool[0]
+    economy = min(pool, key=lambda c: (effective_cost(c), -c.quality))
+    high_tier = max(pool, key=lambda c: (c.quality, -effective_cost(c)))
+    others = [c for c in pool if c is not primary]
+    distinct = [c for c in others if c is not economy and c is not high_tier]
+    fallback = (distinct + [c for c in others if c not in distinct])[:2]
+    return TierSelection(primary=primary, economy=economy, high_tier=high_tier, fallback=fallback)

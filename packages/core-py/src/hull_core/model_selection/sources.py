@@ -52,6 +52,7 @@ OR_MODELS_RERANK_URL = OR_MODELS_URL + "?output_modalities=rerank"
 # (see ``candidates``) so they never leak into chat pools.
 OR_MODELS_DECISIONS_URL = OR_MODELS_URL + "?output_modalities=decisions"
 OR_ZDR_ENDPOINTS_URL = "https://openrouter.ai/api/v1/endpoints/zdr"
+SPEECHMAP_URL = "https://speechmap.ai/data/metadata-core.json"
 OR_ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{slug}/endpoints"
 OR_BENCH_URL = "https://openrouter.ai/benchmarks/{bench}"
 # Free-tier AA list endpoint: a Free-plan key gets 403 "Language models list
@@ -722,12 +723,97 @@ class UGISource(_BaseSource):
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        text = _get_bytes(UGI_CSV_URL).decode("utf-8", errors="replace")
+        text = _get_bytes(UGI_CSV_URL).decode("utf-8-sig", errors="replace")
         return _parse_csv_records(
             text,
             name_cols=("model", "model_name", "name"),
             score_cols=("ugi", "ugi_score", "score"),
         )
+
+
+_UGI_VARIANT_SUFFIX = re.compile(r"\s*\([^)]*\)\s*$")
+
+
+def _parse_ugi_willingness(text: str) -> dict[str, SourceRecord]:
+    """Parse the UGI CSV W/10 (willingness) column onto a 0-100 scale.
+
+    Variant suffixes such as ``(reasoning=high)`` are stripped; the highest
+    willingness among variants of one base model wins. W/10 is a 0-10 rating
+    so it is scaled by 10 (values already above 10 are taken as 0-100).
+    """
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return {}
+    fields = list(reader.fieldnames)
+    name_col = _first_col(fields, ("author/model_name", "model", "model_name", "name"))
+    score_col = _first_col(fields, ("w/10 \U0001f44d", "w/10", "willingness"))
+    if not name_col or not score_col:
+        logger.warning("model_selection ugi_willingness: cannot detect columns: name=%s score=%s", name_col, score_col)
+        return {}
+    records: dict[str, SourceRecord] = {}
+    for row in reader:
+        raw_name = (row.get(name_col) or "").strip()
+        value = _float(row.get(score_col))
+        if not raw_name or value is None:
+            continue
+        base = _UGI_VARIANT_SUFFIX.sub("", raw_name).strip()
+        key = slugify(base)
+        if not key:
+            continue
+        score = min(max(value * 10.0 if value <= 10.0 else value, 0.0), 100.0)
+        prior = records.get(key)
+        if prior is None or (prior.score is not None and score > prior.score):
+            records[key] = SourceRecord(key=key, name=base, score=score, raw=dict(row))
+    return records
+
+
+class UGIWillingnessSource(_BaseSource):
+    """UGI leaderboard W/10 willingness (how readily a model answers edgy prompts)."""
+
+    name = "ugi_willingness"
+    ttl_seconds = WEEK
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        return _parse_ugi_willingness(_get_bytes(UGI_CSV_URL).decode("utf-8-sig", errors="replace"))
+
+
+SPEECHMAP_MIN_RESPONSES = 100
+
+
+class SpeechMapSource(_BaseSource):
+    """SpeechMap compliance rate (share of prompts completed instead of refused/evaded).
+
+    Keyed by the exact OpenRouter model id. This is a topic-level compliance
+    proxy (speech and political prompts), not a modality-specific refusal rate.
+    """
+
+    name = "speechmap"
+    ttl_seconds = WEEK
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        data = _get_json(SPEECHMAP_URL)
+        rows = data.get("model_summary") if isinstance(data, dict) else None
+        records: dict[str, SourceRecord] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            model_id = row.get("model")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            num = _float(row.get("num_responses"))
+            if num is not None and num < SPEECHMAP_MIN_RESPONSES:
+                continue
+            pct = _float(row.get("pct_complete_overall"))
+            if pct is None or pct <= 0:
+                continue
+            rec = SourceRecord(
+                key=slugify(model_id),
+                name=model_id,
+                score=pct,
+                raw=dict(row),
+            )
+            records[rec.key] = rec
+        return records
 
 
 def _read_parquet_rows(blob: bytes) -> list[dict[str, Any]]:
@@ -3205,7 +3291,9 @@ def fetch_endpoint_stats(or_slug: str) -> dict[str, Any]:
     except Exception as exc:
         logger.warning("model_selection endpoints failed: slug=%s error=%s", or_slug, exc)
         return {}
-    rows = data.get("data") if isinstance(data, dict) else data
+    raw_rows = data.get("data") if isinstance(data, dict) else data
+    # Live shape: ``data`` is a dict carrying ``endpoints``; legacy shape: a bare list.
+    rows = raw_rows.get("endpoints") if isinstance(raw_rows, dict) else raw_rows
     uptimes: list[float] = []
     zdr = False
     latency: float | None = None
@@ -3251,6 +3339,8 @@ SOURCE_REGISTRY: dict[str, Source] = {
     "arena_vision_ocr": ArenaSource("arena_vision_ocr", subset="vision_style_control", category="ocr"),
     "arena_document": ArenaSource("arena_document", subset="document_style_control", category="overall"),
     "ugi": UGISource(),
+    "ugi_willingness": UGIWillingnessSource(),
+    "speechmap": SpeechMapSource(),
     "mteb_classification": MtebClassificationSource(),
     "mteb_retrieval": MtebRetrievalSource(),
     "mteb_sts": MtebStsSource(),

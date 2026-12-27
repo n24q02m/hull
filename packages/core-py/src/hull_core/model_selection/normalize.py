@@ -43,6 +43,7 @@ class ModelCandidate:
     litellm_id: str | None = None
     canonical_slug: str | None = None
     scores: dict[str, float] = field(default_factory=dict)  # per-source, normalized 0-100
+    raw_scores: dict[str, float] = field(default_factory=dict)  # per-source, as published (pre-normalization)
     score_cis: dict[str, float] = field(default_factory=dict)
     board_versions: dict[str, str] = field(default_factory=dict)
     quality: float = 0.0  # blended 0-100
@@ -430,6 +431,7 @@ def join_sources(
                 cand = candidates[target]
                 if rec.score is not None:
                     cand.scores[source_name] = rec.score
+                    cand.raw_scores[source_name] = rec.score
                 if rec.score_ci is not None:
                     cand.score_cis[source_name] = rec.score_ci
                 if rec.board_version:
@@ -521,6 +523,8 @@ _PREFERRED_ANCHORS: tuple[str, ...] = (
 _ANCHOR_MIN_MODELS = 10
 _ANCHOR_MIN_OVERLAP = 5
 _ANCHOR_MIN_CORR = 0.2
+# Behavioural boards (refusal/compliance) measure a different axis than capability: never anchor-align them.
+_UNANCHORED_BOARDS: frozenset[str] = frozenset({"speechmap", "ugi_willingness"})
 _AGG_BOARD_WEIGHTS: dict[str, float] = {"benchlm": 0.5}
 
 
@@ -553,6 +557,8 @@ def anchor_calibrate(candidates: list[ModelCandidate]) -> None:
     board_counts: dict[str, int] = {}
     for cand in candidates:
         for src in cand.scores:
+            if src in _UNANCHORED_BOARDS:
+                continue
             board_counts[src] = board_counts.get(src, 0) + 1
     if len(board_counts) < 2:
         return
@@ -939,6 +945,15 @@ def passes_constraints(cand: ModelCandidate, constraints: Constraints) -> bool:
     if constraints.require_structured_outputs and "structured_outputs" not in params:
         return False
     if constraints.require_zdr and cand.zdr_available is not True:
+        return False
+    if constraints.min_any_raw_score and not any(
+        cand.raw_scores.get(board, -math.inf) >= minimum for board, minimum in constraints.min_any_raw_score
+    ):
+        return False
+    if any(
+        board in cand.raw_scores and cand.raw_scores[board] < minimum
+        for board, minimum in constraints.veto_raw_score_below
+    ):
         return False
     if (
         constraints.min_uptime_1d is not None

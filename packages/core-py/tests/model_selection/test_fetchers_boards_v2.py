@@ -68,7 +68,7 @@ def _github_commit_payload(date: str) -> list[dict]:
 
 
 def test_board_aliases_versioned_and_wellformed():
-    assert BOARD_ALIASES_VERSION == "2026-11-26"
+    assert BOARD_ALIASES_VERSION == "2026-12-25"
     for source, mapping in BOARD_ALIASES.items():
         assert source in SOURCE_REGISTRY, f"alias table names unregistered source {source}"
         for key, slug in mapping.items():

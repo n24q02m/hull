@@ -67,7 +67,8 @@ def assign_pareto_ranks(candidates: list[ModelCandidate]) -> None:
 
 
 def knee_point(front: list[ModelCandidate]) -> ModelCandidate | None:
-    """Max perpendicular distance to the chord (cheapest <-> best quality).
+    """Max signed distance above the chord (cheapest <-> best quality) in
+    log-cost / quality space, both scaled to [0, 1].
 
     Frontier < 3 points: 1 point -> itself; 2 points -> the cheaper one (knee
     is undefined, default to thrift).
@@ -80,16 +81,31 @@ def knee_point(front: list[ModelCandidate]) -> ModelCandidate | None:
     best = max(front, key=lambda c: c.quality)
     if cheapest is best:
         return cheapest
-    x0, y0 = effective_cost(cheapest), cheapest.quality
-    x1, y1 = effective_cost(best), best.quality
+    # Scale cost (log10) and quality to [0, 1] so neither axis swamps the other,
+    # then take the point furthest above the chord from the cheapest to the best.
+    xs = {id(c): math.log10(effective_cost(c) + 0.01) for c in front}
+    qs = {id(c): c.quality for c in front}
+    x_lo, x_hi = min(xs.values()), max(xs.values())
+    q_lo, q_hi = min(qs.values()), max(qs.values())
+    if x_hi - x_lo < 1e-9 or q_hi - q_lo < 1e-9:
+        return cheapest
+
+    def _nx(c: ModelCandidate) -> float:
+        return (xs[id(c)] - x_lo) / (x_hi - x_lo)
+
+    def _ny(c: ModelCandidate) -> float:
+        return (qs[id(c)] - q_lo) / (q_hi - q_lo)
+
+    x0, y0 = _nx(cheapest), _ny(cheapest)
+    x1, y1 = _nx(best), _ny(best)
     dx, dy = x1 - x0, y1 - y0
     norm = math.hypot(dx, dy)
     if norm == 0:
         return cheapest
 
     def _dist(c: ModelCandidate) -> float:
-        # perpendicular distance from the point to the line through (x0,y0)-(x1,y1)
-        return abs(dy * (effective_cost(c) - x0) - dx * (c.quality - y0)) / norm
+        # signed distance above the chord (positive = more quality than the straight cost/quality trade)
+        return (dx * (_ny(c) - y0) - dy * (_nx(c) - x0)) / norm
 
     return max(front, key=_dist)
 

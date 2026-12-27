@@ -90,7 +90,7 @@ identity = [
 # Optional and heavy: downloads its own sealed Firefox build on first launch
 # unless STEALTHFOX_BINARY points at one.
 invisible = [
-    "invisible-playwright>=0.63,<0.64",
+    "invisible-playwright>=0.64,<0.65",
 ]
 # model_selection MTEB leaderboard fetchers aggregate the public mteb/results
 # HF dataset, which ships as parquet — pyarrow is the reader (fail-open

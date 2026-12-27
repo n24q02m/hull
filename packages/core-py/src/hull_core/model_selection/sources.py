@@ -31,7 +31,10 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import httpx
+
 from hull_core.http import get_ssrf_safe_sync_client
+from hull_core.model_selection.board_aliases import NEON_MODEL_ALIASES
 from hull_core.model_selection.mteb_tasks import task_family
 
 logger = logging.getLogger(__name__)
@@ -49,6 +52,7 @@ OR_MODELS_RERANK_URL = OR_MODELS_URL + "?output_modalities=rerank"
 # (see ``candidates``) so they never leak into chat pools.
 OR_MODELS_DECISIONS_URL = OR_MODELS_URL + "?output_modalities=decisions"
 OR_ZDR_ENDPOINTS_URL = "https://openrouter.ai/api/v1/endpoints/zdr"
+SPEECHMAP_URL = "https://speechmap.ai/data/metadata-core.json"
 OR_ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{slug}/endpoints"
 OR_BENCH_URL = "https://openrouter.ai/benchmarks/{bench}"
 # Free-tier AA list endpoint: a Free-plan key gets 403 "Language models list
@@ -60,13 +64,15 @@ AA_DECISION_INDEX_V21_URL = "https://artificialanalysis.ai/api/v2/language/decis
 # anonymous); the author's space ships the same leaderboard as CSV with a
 # richer schema ("author/model_name", "UGI <trophy>") — still public.
 UGI_CSV_URL = "https://huggingface.co/spaces/DontPlanToEnd/UGI-Leaderboard/resolve/main/ugi-leaderboard-data.csv"
-# LMArena leaderboard releases (dataset, updated near-daily; the old
-# spaces/.../arena-leaderboard/resolve/main/leaderboard_table.parquet path
-# 404s — verified 2026-10-07). One parquet carries every category view;
-# ``ArenaSource`` reads the ``overall`` category.
-ARENA_PARQUET_URL = (
-    "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main/text/latest-00000-of-00001.parquet"
+# LMArena leaderboard releases (dataset, updated daily on Hugging Face).
+# Style-controlled views live under ``*_style_control`` subsets with
+# ``category == "overall"`` (or task slices like ``non_english``,
+# ``creative_writing``, ``instruction_following``, ``ocr``,
+# ``industry_medicine_and_healthcare``).
+ARENA_SUBSET_URL = (
+    "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main/{subset}/latest-00000-of-00001.parquet"
 )
+ARENA_PARQUET_URL = ARENA_SUBSET_URL.format(subset="text_style_control")
 
 VALS_BENCH_URL = "https://www.vals.ai/benchmarks/{board}"
 BENCHLM_MD_URL = "https://benchlm.ai/md/index.md"
@@ -115,7 +121,15 @@ GAIA_RESULTS_URL = (
 S1MB_URL = "https://hotchpotch-s1mb-leaderboard.hf.space/api/display"
 SYSTEM_ONE_BENCH_URL = "https://systemonebench.dev/results.json"
 SYSTEM_ONE_BENCH_META_URL = "https://systemonebench.dev/meta.json"
-RTEB_HOLDOUT_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28beta%29/scores"
+RTEB_HOLDOUT_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28eng%2C%20v1%29/scores"
+RTEB_HOLDOUT_FALLBACK_URLS: tuple[str, ...] = (
+    RTEB_HOLDOUT_URL,
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28beta%29/scores",
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB/scores",
+    "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28v1%29/scores",
+)
+RTEB_HEALTH_V1_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/RTEB%28Health%2C%20v1%29/scores"
+BEIR_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/BEIR/scores"
 MTEB_V2_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/MTEB%28Multilingual%2C%20v2%29/scores"
 VIDORE_V3_URL = "https://mteb-leaderboard-backend.hf.space/v1/benchmarks/ViDoRe%28v3%29/scores"
 MTEB_V2_CROSSENCODER_URL = (
@@ -212,6 +226,7 @@ class SourceStatus:
     # Verbatim credit line for licensed datasets (OR usage is CC BY 4.0).
     attribution: str | None = None
     requires_golden_set_confirmation: bool = False
+    optional: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"status": self.status, "fetched_at": self.fetched_at, "row_count": self.row_count}
@@ -223,6 +238,8 @@ class SourceStatus:
             out["attribution"] = self.attribution
         if self.requires_golden_set_confirmation:
             out["requires_golden_set_confirmation"] = True
+        if self.optional:
+            out["optional"] = True
         return out
 
 
@@ -479,6 +496,159 @@ class OpenRouterModelsSource(_BaseSource):
         return records
 
 
+class NeonGatewayModelsSource(_BaseSource):
+    """Optional multi-provider catalog backbone: ``GET {NEON_AI_GATEWAY_BASE_URL}/models``.
+
+    Normalizes hyphenated Neon gateway slugs (e.g. ``qwen35-122b-a10b``,
+    ``glm-5-3-flash``, ``deepseek-v4-1-flash-1214-fast``, ``llama-4-maverick``,
+    ``qwen3-embedding-0-6b``) to canonical OpenRouter-compatible slugs via
+    :data:`hull_core.model_selection.board_aliases.NEON_MODEL_ALIASES` so
+    public leaderboard scores join cleanly onto Neon routes.
+    """
+
+    name = "neon_gateway_models"
+    ttl_seconds = DAY
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        env_prefix: str = "HULL_",
+    ) -> None:
+        super().__init__()
+        self._api_key = api_key
+        self._base_url = base_url
+        self._env_prefix = env_prefix
+
+    def _resolve_base_url(self) -> str:
+        if self._base_url:
+            return self._base_url.rstrip("/")
+        prefixes = (self._env_prefix, "") if self._env_prefix else ("",)
+        for pfx in prefixes:
+            val = os.environ.get(f"{pfx}NEON_AI_GATEWAY_BASE_URL")
+            if val:
+                return val.rstrip("/")
+        return ""
+
+    def _resolve_api_key(self) -> str:
+        if self._api_key is not None:
+            return self._api_key
+        prefixes = (self._env_prefix, "") if self._env_prefix else ("",)
+        for pfx in prefixes:
+            val = os.environ.get(f"{pfx}NEON_AI_GATEWAY_API_KEY")
+            if val:
+                return val
+        return ""
+
+    def is_configured(self) -> bool:
+        return bool(self._resolve_base_url())
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        base_url = self._resolve_base_url()
+        if not base_url:
+            self.missing_reason = "neon_gateway_not_configured"
+            return {}
+        api_key = self._resolve_api_key()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        data = _get_json(f"{base_url}/models", headers=headers)
+        rows = data.get("data") if isinstance(data, dict) else data
+        records: dict[str, SourceRecord] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            raw_id = str(row.get("id") or "").strip()
+            if not raw_id:
+                continue
+            bare_id = raw_id.removeprefix("neon/").removeprefix("neon:")
+            neon_slug = f"neon/{bare_id}"
+            canonical = (
+                NEON_MODEL_ALIASES.get(bare_id) or NEON_MODEL_ALIASES.get(slugify(bare_id)) or row.get("canonical_slug")
+            )
+            norm = dict(row)
+            norm["id"] = neon_slug
+            norm["provider"] = "neon"
+            norm["neon_model_id"] = bare_id
+            if canonical:
+                norm["canonical_slug"] = canonical
+            norm.setdefault("name", row.get("name") or bare_id)
+            norm["context_length"] = int(row.get("context_length") or row.get("max_context_length") or 128_000)
+            endpoints = [str(e) for e in (row.get("endpoints") or ())]
+            dialects = [str(d) for d in (row.get("dialects") or ())]
+            features = row.get("features") if isinstance(row.get("features"), dict) else {}
+            is_embed = bool(features.get("embeddings")) or "/v1/embeddings" in endpoints or "embed" in bare_id.lower()
+            is_decision_only = dialects == ["systemone"] or (
+                any("systemone" in e for e in endpoints) and "/v1/chat/completions" not in endpoints
+            )
+            if "architecture" not in norm:
+                norm["architecture"] = {"modality": "text->embeddings" if is_embed else "text->text"}
+            if is_decision_only:
+                norm["_or_segments"] = ["decisions"]
+            elif is_embed:
+                norm["_or_segments"] = ["embeddings"]
+            else:
+                norm.setdefault("_or_segments", ["text"])
+            norm.setdefault(
+                "supported_parameters", list(row.get("supported_parameters") or ["tools", "structured_outputs"])
+            )
+            pricing = norm.get("pricing")
+            if isinstance(pricing, dict):
+                p_copy = dict(pricing)
+                if "prompt" not in p_copy and "prompt_per_1m" in p_copy:
+                    p_in = _float(p_copy.get("prompt_per_1m"))
+                    if p_in is not None:
+                        p_copy["prompt"] = str(p_in / 1e6)
+                if "completion" not in p_copy and "completion_per_1m" in p_copy:
+                    p_out = _float(p_copy.get("completion_per_1m"))
+                    if p_out is not None:
+                        p_copy["completion"] = str(p_out / 1e6)
+                norm["pricing"] = p_copy
+            if "_or_zdr_available" not in norm and "zdr_available" not in norm:
+                norm["zdr_available"] = bool(row.get("zdr_verified", False))
+            records[neon_slug] = SourceRecord(key=neon_slug, name=str(norm["name"]), raw=norm)
+        return records
+
+
+class FastRetrievalLocalSource(_BaseSource):
+    """Local ONNX fastretrieval embedding & reranker catalog (zero-cost, inherently ZDR)."""
+
+    name = "fastretrieval_local"
+    ttl_seconds = WEEK
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        entries: tuple[dict[str, Any], ...] = (
+            {
+                "id": "n24q02m/Qwen3-Embedding-0.6B-ONNX",
+                "name": "Qwen3-Embedding-0.6B-ONNX (local)",
+                "provider": "local",
+                "canonical_slug": "qwen/qwen3-embedding-0.6b",
+                "hugging_face_id": "Qwen/Qwen3-Embedding-0.6B",
+                "context_length": 32_768,
+                "architecture": {"modality": "text->embeddings"},
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": [],
+                "zdr_available": True,
+                "_or_segments": ["embeddings"],
+            },
+            {
+                "id": "n24q02m/Qwen3-Reranker-0.6B-ONNX-YesNo",
+                "name": "Qwen3-Reranker-0.6B-ONNX-YesNo (local)",
+                "provider": "local",
+                "canonical_slug": "qwen/qwen3-reranker-0.6b",
+                "hugging_face_id": "Qwen/Qwen3-Reranker-0.6B",
+                "context_length": 32_768,
+                "architecture": {"modality": "text->rerank"},
+                "pricing": {"prompt": "0", "completion": "0"},
+                "supported_parameters": [],
+                "zdr_available": True,
+                "_or_segments": ["rerank"],
+            },
+        )
+        return {
+            str(row["id"]): SourceRecord(key=str(row["id"]), name=str(row["name"]), raw=dict(row)) for row in entries
+        }
+
+
 class ArtificialAnalysisSource(_BaseSource):
     """AA Data API free tier: GET /api/v2/language/models/free, header
     ``x-api-key``.
@@ -553,12 +723,97 @@ class UGISource(_BaseSource):
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        text = _get_bytes(UGI_CSV_URL).decode("utf-8", errors="replace")
+        text = _get_bytes(UGI_CSV_URL).decode("utf-8-sig", errors="replace")
         return _parse_csv_records(
             text,
             name_cols=("model", "model_name", "name"),
             score_cols=("ugi", "ugi_score", "score"),
         )
+
+
+_UGI_VARIANT_SUFFIX = re.compile(r"\s*\([^)]*\)\s*$")
+
+
+def _parse_ugi_willingness(text: str) -> dict[str, SourceRecord]:
+    """Parse the UGI CSV W/10 (willingness) column onto a 0-100 scale.
+
+    Variant suffixes such as ``(reasoning=high)`` are stripped; the highest
+    willingness among variants of one base model wins. W/10 is a 0-10 rating
+    so it is scaled by 10 (values already above 10 are taken as 0-100).
+    """
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return {}
+    fields = list(reader.fieldnames)
+    name_col = _first_col(fields, ("author/model_name", "model", "model_name", "name"))
+    score_col = _first_col(fields, ("w/10 \U0001f44d", "w/10", "willingness"))
+    if not name_col or not score_col:
+        logger.warning("model_selection ugi_willingness: cannot detect columns: name=%s score=%s", name_col, score_col)
+        return {}
+    records: dict[str, SourceRecord] = {}
+    for row in reader:
+        raw_name = (row.get(name_col) or "").strip()
+        value = _float(row.get(score_col))
+        if not raw_name or value is None:
+            continue
+        base = _UGI_VARIANT_SUFFIX.sub("", raw_name).strip()
+        key = slugify(base)
+        if not key:
+            continue
+        score = min(max(value * 10.0 if value <= 10.0 else value, 0.0), 100.0)
+        prior = records.get(key)
+        if prior is None or (prior.score is not None and score > prior.score):
+            records[key] = SourceRecord(key=key, name=base, score=score, raw=dict(row))
+    return records
+
+
+class UGIWillingnessSource(_BaseSource):
+    """UGI leaderboard W/10 willingness (how readily a model answers edgy prompts)."""
+
+    name = "ugi_willingness"
+    ttl_seconds = WEEK
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        return _parse_ugi_willingness(_get_bytes(UGI_CSV_URL).decode("utf-8-sig", errors="replace"))
+
+
+SPEECHMAP_MIN_RESPONSES = 100
+
+
+class SpeechMapSource(_BaseSource):
+    """SpeechMap compliance rate (share of prompts completed instead of refused/evaded).
+
+    Keyed by the exact OpenRouter model id. This is a topic-level compliance
+    proxy (speech and political prompts), not a modality-specific refusal rate.
+    """
+
+    name = "speechmap"
+    ttl_seconds = WEEK
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        data = _get_json(SPEECHMAP_URL)
+        rows = data.get("model_summary") if isinstance(data, dict) else None
+        records: dict[str, SourceRecord] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            model_id = row.get("model")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            num = _float(row.get("num_responses"))
+            if num is not None and num < SPEECHMAP_MIN_RESPONSES:
+                continue
+            pct = _float(row.get("pct_complete_overall"))
+            if pct is None or pct <= 0:
+                continue
+            rec = SourceRecord(
+                key=slugify(model_id),
+                name=model_id,
+                score=pct,
+                raw=dict(row),
+            )
+            records[rec.key] = rec
+        return records
 
 
 def _read_parquet_rows(blob: bytes) -> list[dict[str, Any]]:
@@ -579,42 +834,71 @@ def _read_parquet_rows(blob: bytes) -> list[dict[str, Any]]:
 class ArenaSource(_BaseSource):
     """LMArena via the ``lmarena-ai/leaderboard-dataset`` HF release — Elo board.
 
-    Prefers ``overall_style_control`` (Style Control Elo) when present, falling
-    back to ``overall`` when the snapshot carries only unadjusted ratings.
+    Reads ``text_style_control`` (or another subset like ``vision_style_control``,
+    ``document_style_control``, ``text_factuality``) and filters on ``category``.
+    Strips effort/tier/snapshot suffixes (``(Max)/(High)/(xHigh)/(Medium)/(Low)``)
+    so late-2026 frontier models join OpenRouter routes cleanly, keeping the
+    highest observed rating per base model.
     """
 
-    name = "arena"
     ttl_seconds = WEEK
 
+    def __init__(
+        self,
+        name: str = "arena",
+        *,
+        subset: str = "text_style_control",
+        category: str = "overall",
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.subset = subset
+        self.category = category
+
     def _fetch(self) -> dict[str, SourceRecord]:
-        rows = _read_parquet_rows(_get_bytes(ARENA_PARQUET_URL))
-        has_style_control = any(str(row.get("category") or "") == "overall_style_control" for row in rows)
-        target_category = "overall_style_control" if has_style_control else "overall"
-        records: dict[str, SourceRecord] = {}
+        url = ARENA_PARQUET_URL if self.subset == "text_style_control" else ARENA_SUBSET_URL.format(subset=self.subset)
+        rows = _read_parquet_rows(_get_bytes(url))
+        target_category = self.category
+        if target_category == "overall" and any(
+            str(row.get("category") or "") == "overall_style_control" for row in rows
+        ):
+            target_category = "overall_style_control"
+        best: dict[str, tuple[float, SourceRecord]] = {}
         dates: list[str] = []
         for row in rows:
             if str(row.get("category") or "overall") != target_category:
                 continue
-            name = str(row.get("model_name") or "").strip()
+            raw_name = str(row.get("model_name") or "").strip()
+            name = raw_name
+            for _ in range(3):
+                stripped = _ARENA_SNAPSHOT_SUFFIX.sub("", _ARENA_TIER_SUFFIX.sub("", name)).strip()
+                if stripped == name:
+                    break
+                name = stripped
             score = _float(row.get("rating"))
             if not name or score is None:
                 continue
-            date = str(row.get("leaderboard_publish_date") or "")
-            if date:
-                dates.append(date)
+            date_str = str(row.get("leaderboard_publish_date") or "")
+            if date_str:
+                dates.append(date_str)
             lo, hi = _float(row.get("rating_lower")), _float(row.get("rating_upper"))
             ci = (hi - lo) / 2 if lo is not None and hi is not None else None
+            key = slugify(name)
+            if not key:
+                continue
             rec = SourceRecord(
-                key=slugify(name),
+                key=key,
                 name=name,
                 score=score,
                 score_ci=ci,
-                board_version=date or None,
+                board_version=date_str or None,
                 raw=dict(row),
             )
-            records[rec.key] = rec
+            prev = best.get(key)
+            if prev is None or score > prev[0]:
+                best[key] = (score, rec)
         self.board_updated_at = max(dates) if dates else None
-        return records
+        return {k: rec for k, (_, rec) in best.items()}
 
 
 # --- boards-v2 fetchers (2026-10-09 directive: closed-inclusive boards + OR usage)
@@ -643,7 +927,10 @@ OR_USAGE_DAILY_URL = "https://openrouter.ai/api/v1/datasets/rankings-daily"
 OR_USAGE_FRONTEND_URL = "https://openrouter.ai/api/frontend/v1/rankings/models"
 OR_USAGE_WINDOW_DAYS = 30
 
-_ARENA_TIER_SUFFIX = re.compile(r"\s*\((?:Max|High|xHigh)\)\s*$")
+_ARENA_TIER_SUFFIX = re.compile(
+    r"\s*\((?:Max|xHigh|High|Medium|Low|Minimal|Thinking|No Thinking)\)\s*$",
+    re.I,
+)
 _ARENA_SNAPSHOT_SUFFIX = re.compile(r"\s*\(\d{3,4}\)\s*$")
 _WMT25_LATEX_TOKEN = re.compile(r"\\[a-zA-Z]+")
 _OR_PERMASLUG_DATE_TAIL = re.compile(r"-\d{8}$")
@@ -1154,23 +1441,106 @@ class MtebRerankingSource(_MtebFamilySource):
 # slugified display name otherwise.
 
 
+_VALS_METRIC_RE = re.compile(r"^\$?\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMbB]?)$")
+
+
+def _parse_vals_metric(cell: str, *, require_dollar: bool = False) -> float | None:
+    """Parse a single Vals.ai telemetry cell (``$19.70``, ``16.75m``, ``65.37k``).
+
+    Rejects rate-pair cells like ``$4 / $20`` and placeholder dashes ``-``.
+    """
+    text = cell.strip().replace(",", "")
+    if not text or text == "-" or "/" in text:
+        return None
+    if require_dollar and "$" not in text:
+        return None
+    m = _VALS_METRIC_RE.match(text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "k":
+        val *= 1e3
+    elif unit == "m":
+        val *= 1e6
+    elif unit == "b":
+        val *= 1e9
+    return val
+
+
 def _parse_vals_table(html: str) -> dict[str, SourceRecord]:
-    """vals.ai accessibility table: rank, model link (/models/<slug>), accuracy%."""
+    """vals.ai accessibility table: rank, model link (/models/<slug>), [scaffold], accuracy%,
+    plus optional real task-cost telemetry (``Cost / Test``, ``Tokens / Test``).
+
+    Explicitly prefers cells containing ``%`` so the leading ``Rank`` integer
+    column (``<td>1</td>``) is never mistaken for an accuracy score. When a
+    model appears on multiple rows (e.g. different agent harnesses on
+    ``terminal-bench-4-1`` or ``swebench``), keeps the highest accuracy and
+    its matching task-cost telemetry.
+    """
+    cost_col_idx: int | None = None
+    tokens_col_idx: int | None = None
+    thead_m = re.search(r"<thead[^>]*>(.*?)</thead>", html, re.S | re.I)
+    if thead_m:
+        headers = [_strip_tags(c).lower() for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", thead_m.group(1), re.S)]
+        for i, h in enumerate(headers):
+            if "cost / test" in h:
+                cost_col_idx = i
+            elif "tokens / test" in h:
+                tokens_col_idx = i
+
     records: dict[str, SourceRecord] = {}
     for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
         m = re.search(r'<a[^>]+href="/models/([^"]+)"[^>]*>(.*?)</a>', tr, re.S)
         if not m:
             continue
         slug, name = m.group(1), _strip_tags(m.group(2))
+        cells = [_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+        all_cells = [_strip_tags(c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, re.S)]
         score = None
-        for cell in (_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)):
-            pct = _parse_pct(cell)
-            if pct is not None:
-                score = pct
-                break
+        for cell in cells:
+            if "%" in cell:
+                pct = _parse_pct(cell)
+                if pct is not None:
+                    score = pct
+                    break
+        if score is None:
+            # Fallback only on non-rank cells (skip cells[0] which is Rank).
+            for cell in cells[1:]:
+                if "$" in cell:
+                    continue
+                pct = _parse_pct(cell)
+                if pct is not None:
+                    score = pct
+                    break
         if score is None or not slug:
             continue
-        records[slug] = SourceRecord(key=slug, name=name, score=score)
+        raw: dict[str, Any] = {}
+        if cost_col_idx is not None and cost_col_idx < len(all_cells):
+            cost_val = _parse_vals_metric(all_cells[cost_col_idx], require_dollar=True)
+            if cost_val is not None and cost_val > 0:
+                raw["cost_per_test_usd"] = cost_val
+        if tokens_col_idx is not None and tokens_col_idx < len(all_cells):
+            tok_val = _parse_vals_metric(all_cells[tokens_col_idx])
+            if tok_val is not None and tok_val > 0:
+                raw["tokens_per_test"] = tok_val
+        prev = records.get(slug)
+        if prev is None or (prev.score is not None and score > prev.score):
+            records[slug] = SourceRecord(key=slug, name=name, score=score, raw=raw)
+    tok_vals = [
+        float(r.raw["tokens_per_test"])
+        for r in records.values()
+        if isinstance(r.raw.get("tokens_per_test"), (int, float))
+    ]
+    if len(tok_vals) >= 5:
+        sorted_toks = sorted(tok_vals)
+        mid = len(sorted_toks) // 2
+        board_med_tok = (
+            sorted_toks[mid] if len(sorted_toks) % 2 == 1 else (sorted_toks[mid - 1] + sorted_toks[mid]) / 2.0
+        )
+        for rec in records.values():
+            if "tokens_per_test" in rec.raw:
+                rec.raw["board_median_tokens_per_test"] = board_med_tok
     return records
 
 
@@ -1663,10 +2033,15 @@ def _parse_aa_decision_index_v2_1(data: Any) -> dict[str, SourceRecord]:
 
 
 class AaDecisionIndexV21Source(_BaseSource):
-    """Artificial Analysis Decision Index v2.1 (11/2026 decision leaderboard)."""
+    """Artificial Analysis Decision Index v2.1 (11/2026 decision leaderboard).
+
+    Marked optional when a free-tier ``AA_API_KEY`` is used (the decision index
+    endpoint may return 401/403/404 on free plans).
+    """
 
     name = "aa_decision_index_v2_1"
     ttl_seconds = DAY
+    optional_on_free_key = True
 
     def __init__(self, api_key: str | None = None) -> None:
         super().__init__()
@@ -1677,7 +2052,18 @@ class AaDecisionIndexV21Source(_BaseSource):
         if not api_key:
             self.missing_reason = "aa_api_key_required"
             return {}
-        data = _get_json(AA_DECISION_INDEX_V21_URL, headers={"x-api-key": api_key})
+        try:
+            data = _get_json(AA_DECISION_INDEX_V21_URL, headers={"x-api-key": api_key})
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 0
+            if status_code in (401, 403, 404):
+                self.missing_reason = "aa_decision_index_optional_on_free_key"
+                logger.info(
+                    "model_selection: aa_decision_index_v2_1 unavailable on free key (HTTP %d); treating as optional",
+                    status_code,
+                )
+                return {}
+            raise
         records = _parse_aa_decision_index_v2_1(data)
         if not records:
             self.missing_reason = "aa_decision_index_empty"
@@ -1928,13 +2314,33 @@ def _parse_rteb_holdout_json(data: Any) -> dict[str, SourceRecord]:
 
 
 class RtebHoldoutSource(_BaseSource):
-    """RTEB(beta) embedding leaderboard via ``mteb-leaderboard-backend.hf.space``."""
+    """RTEB embedding leaderboard via ``mteb-leaderboard-backend.hf.space``.
+
+    Falls back across known benchmark URL variants when ``RTEB(beta)`` returns
+    HTTP 404, and degrades gracefully with ``rteb_holdout_404_not_found`` if
+    every candidate URL returns 404.
+    """
 
     name = "rteb_holdout"
     ttl_seconds = WEEK
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        return _parse_rteb_holdout_json(_get_json(RTEB_HOLDOUT_URL))
+        saw_404 = False
+        for url in RTEB_HOLDOUT_FALLBACK_URLS:
+            try:
+                data = _get_json(url)
+            except httpx.HTTPStatusError as exc:
+                if exc.response is not None and exc.response.status_code == 404:
+                    saw_404 = True
+                    logger.info("model_selection rteb_holdout 404 at %s; trying fallback URL", url)
+                    continue
+                raise
+            parsed = _parse_rteb_holdout_json(data)
+            if parsed:
+                return parsed
+        if saw_404:
+            self.missing_reason = "rteb_holdout_404_not_found"
+        return {}
 
 
 def _parse_mteb_v2_json(data: Any) -> dict[str, SourceRecord]:
@@ -1957,6 +2363,41 @@ class MtebV2Source(_BaseSource):
 
     def _fetch(self) -> dict[str, SourceRecord]:
         return _parse_mteb_v2_json(_get_json(MTEB_V2_URL))
+
+
+class MtebBackendBenchmarkSource(_BaseSource):
+    """Generic MTEB backend benchmark fetcher (e.g. ``BEIR``, ``RTEB(Health, v1)``)."""
+
+    ttl_seconds = WEEK
+
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        *,
+        default_version: str | None = None,
+        prefer_private: bool = False,
+    ) -> None:
+        super().__init__()
+        self.name = name
+        self.url = url
+        self.default_version = default_version
+        self.prefer_private = prefer_private
+
+    def _fetch(self) -> dict[str, SourceRecord]:
+        data = _get_json(self.url)
+        parsed = _parse_mteb_backend_scores(
+            data,
+            default_version=self.default_version,
+            prefer_private=self.prefer_private,
+        )
+        if parsed:
+            return parsed
+        return _parse_json_board(
+            data,
+            score_keys=("mean_task", "ndcg_at_10", "mean", "score", "overall"),
+            default_version=self.default_version,
+        )
 
 
 def _parse_vidore_v3_json(data: Any) -> dict[str, SourceRecord]:
@@ -2215,6 +2656,58 @@ def _parse_scale_html(html: str) -> dict[str, SourceRecord]:
     return {k: rec for k, (_, rec) in best.items()}
 
 
+def _calibrate_scale_subboards(
+    board_scores: dict[str, dict[str, float]],
+) -> dict[str, dict[str, float]]:
+    """Align Scale SEAL sub-boards onto a common scale before per-model averaging.
+
+    Sub-boards differ widely in raw difficulty (e.g. ``rli`` max ~53% vs
+    ``swe_bench_pro_public_v2`` max ~98%). Averaging raw percentages penalizes
+    frontier models tested on harder sub-boards. When multiple models exist on
+    a sub-board, min-max normalize each sub-board to ``0..100`` and align
+    secondary sub-boards onto the broadest sub-board via overlapping mean/std.
+    Single-model sub-boards preserve their raw score untouched.
+    """
+    non_empty = {b: scores for b, scores in board_scores.items() if scores}
+    if not non_empty or all(len(scores) < 2 for scores in non_empty.values()):
+        return non_empty
+
+    normed: dict[str, dict[str, float]] = {}
+    for board, scores in non_empty.items():
+        if len(scores) < 2:
+            normed[board] = dict(scores)
+            continue
+        vals = list(scores.values())
+        lo, hi = min(vals), max(vals)
+        if hi == lo:
+            normed[board] = {k: 100.0 for k in scores}
+        else:
+            normed[board] = {k: (v - lo) / (hi - lo) * 100.0 for k, v in scores.items()}
+
+    # Anchor alignment across sub-boards using the broadest sub-board as reference
+    anchor_board = max(normed, key=lambda b: len(normed[b]))
+    anchor = normed[anchor_board]
+    calibrated: dict[str, dict[str, float]] = {anchor_board: dict(anchor)}
+    for board, scores in normed.items():
+        if board == anchor_board:
+            continue
+        overlap = [k for k in scores if k in anchor]
+        if len(overlap) >= 3:
+            b_vals = [scores[k] for k in overlap]
+            a_vals = [anchor[k] for k in overlap]
+            mu_b = sum(b_vals) / len(b_vals)
+            mu_a = sum(a_vals) / len(a_vals)
+            sd_b = (sum((v - mu_b) ** 2 for v in b_vals) / len(b_vals)) ** 0.5
+            sd_a = (sum((v - mu_a) ** 2 for v in a_vals) / len(a_vals)) ** 0.5
+            if sd_b > 1e-6 and sd_a > 1e-6:
+                lam = len(overlap) / (len(overlap) + 3.0)
+                scale = lam * (sd_a / sd_b) + (1.0 - lam)
+                calibrated[board] = {k: min(max(mu_a + scale * (v - mu_b), 0.0), 100.0) for k, v in scores.items()}
+                continue
+        calibrated[board] = dict(scores)
+    return calibrated
+
+
 class _ScaleMultiBoardSource(_BaseSource):
     """Base fetcher for Scale SEAL SSR leaderboards across multiple sub-boards."""
 
@@ -2222,7 +2715,8 @@ class _ScaleMultiBoardSource(_BaseSource):
     boards: tuple[str, ...] = ()
 
     def _fetch(self) -> dict[str, SourceRecord]:
-        per_model: dict[str, dict[str, float]] = {}
+        per_board: dict[str, dict[str, float]] = {}
+        per_model_raw: dict[str, dict[str, float]] = {}
         per_model_ci: dict[str, dict[str, float]] = {}
         names: dict[str, str] = {}
         for board in self.boards:
@@ -2234,20 +2728,25 @@ class _ScaleMultiBoardSource(_BaseSource):
             for key, rec in _parse_scale_html(html).items():
                 if rec.score is None:
                     continue
-                per_model.setdefault(key, {})[board] = rec.score
+                per_board.setdefault(board, {})[key] = rec.score
+                per_model_raw.setdefault(key, {})[board] = rec.score
                 names.setdefault(key, rec.name)
                 if rec.score_ci is not None:
                     per_model_ci.setdefault(key, {})[board] = rec.score_ci
+        calibrated = _calibrate_scale_subboards(per_board)
+        per_model_cal: dict[str, list[float]] = {}
+        for _board, bscores in calibrated.items():
+            for key, val in bscores.items():
+                per_model_cal.setdefault(key, []).append(val)
         records: dict[str, SourceRecord] = {}
-        for key, bscores in per_model.items():
-            vals = list(bscores.values())
+        for key, vals in per_model_cal.items():
             cis = list(per_model_ci.get(key, {}).values())
             records[key] = SourceRecord(
                 key=key,
                 name=names[key],
                 score=round(sum(vals) / len(vals), 4),
                 score_ci=max(cis) if cis else None,
-                raw={"boards": bscores},
+                raw={"boards": per_model_raw.get(key, {})},
             )
         return records
 
@@ -2792,7 +3291,9 @@ def fetch_endpoint_stats(or_slug: str) -> dict[str, Any]:
     except Exception as exc:
         logger.warning("model_selection endpoints failed: slug=%s error=%s", or_slug, exc)
         return {}
-    rows = data.get("data") if isinstance(data, dict) else data
+    raw_rows = data.get("data") if isinstance(data, dict) else data
+    # Live shape: ``data`` is a dict carrying ``endpoints``; legacy shape: a bare list.
+    rows = raw_rows.get("endpoints") if isinstance(raw_rows, dict) else raw_rows
     uptimes: list[float] = []
     zdr = False
     latency: float | None = None
@@ -2821,21 +3322,37 @@ def fetch_endpoint_stats(or_slug: str) -> dict[str, Any]:
 # plugin sources via ``candidates(..., sources={...})`` overrides.
 SOURCE_REGISTRY: dict[str, Source] = {
     "openrouter_models": OpenRouterModelsSource(),
+    "neon_gateway_models": NeonGatewayModelsSource(),
+    "fastretrieval_local": FastRetrievalLocalSource(),
     "artificial_analysis": ArtificialAnalysisSource(),
-    "arena": ArenaSource(),
+    "arena": ArenaSource("arena", subset="text_style_control", category="overall"),
+    "arena_non_english": ArenaSource("arena_non_english", subset="text_style_control", category="non_english"),
+    "arena_creative_writing": ArenaSource(
+        "arena_creative_writing", subset="text_style_control", category="creative_writing"
+    ),
+    "arena_if": ArenaSource("arena_if", subset="text_style_control", category="instruction_following"),
+    "arena_healthcare": ArenaSource(
+        "arena_healthcare", subset="text_style_control", category="industry_medicine_and_healthcare"
+    ),
+    "arena_factuality": ArenaSource("arena_factuality", subset="text_factuality", category="overall"),
+    "arena_vision": ArenaSource("arena_vision", subset="vision_style_control", category="overall"),
+    "arena_vision_ocr": ArenaSource("arena_vision_ocr", subset="vision_style_control", category="ocr"),
+    "arena_document": ArenaSource("arena_document", subset="document_style_control", category="overall"),
     "ugi": UGISource(),
+    "ugi_willingness": UGIWillingnessSource(),
+    "speechmap": SpeechMapSource(),
     "mteb_classification": MtebClassificationSource(),
     "mteb_retrieval": MtebRetrievalSource(),
     "mteb_sts": MtebStsSource(),
     "mteb_reranking": MtebRerankingSource(),
-    # vals.ai boards (static Astro tables, research §1)
+    # vals.ai boards (static Astro tables, Accuracy% parser fixed 2026-12-25)
     "vals_index": ValsSource("vals_index", "vals_index"),
     "vals_medscribe": ValsSource("vals_medscribe", "medscribe"),
+    "vals_medcode": ValsSource("vals_medcode", "medcode"),
+    "vals_multimodal_index": ValsSource("vals_multimodal_index", "vals_multimodal_index"),
+    "vals_terminal_bench": ValsSource("vals_terminal_bench", "terminal-bench-4-1"),
+    "vals_swebench": ValsSource("vals_swebench", "swebench"),
     "vals_cua_bench": ValsSource("vals_cua_bench", "cua_bench"),
-    # boards-v2 (2026-10-09): LegalBench proxy board — classification has no
-    # living specialized board (mteb_classification only joined embedding
-    # models); this is an explicitly-labeled proxy, not a chat-classification
-    # board.
     "vals_legal_bench": ValsSource("vals_legal_bench", "legal_bench"),
     # meta-aggregator (markdown alternate, research §1)
     "benchlm": BenchLMSource(),
@@ -2876,8 +3393,10 @@ SOURCE_REGISTRY: dict[str, Source] = {
         "no route (probed 2026-11-20)",
     ),
     "bridge": BridgeSource(),
-    # vision/manga text-in-image (research §2.5)
+    # vision/instruction-following specialized boards (llm-stats)
     "ocrbench": LLMStatsSource("ocrbench", "ocrbench"),
+    "mmmu_pro": LLMStatsSource("mmmu_pro", "mmmu-pro"),
+    "ifbench": LLMStatsSource("ifbench", "ifbench"),
     # story-gen / EQ-Bench suite (research §2.2)
     "eqbench_creative_v3": EqBenchCsvSource(
         "eqbench_creative_v3",
@@ -2910,6 +3429,10 @@ SOURCE_REGISTRY: dict[str, Source] = {
     "s1mb": S1MBSource(),
     "system_one_bench": SystemOneBenchSource(),
     "rteb_holdout": RtebHoldoutSource(),
+    "rteb_health_v1": MtebBackendBenchmarkSource(
+        "rteb_health_v1", RTEB_HEALTH_V1_URL, default_version="v1", prefer_private=True
+    ),
+    "beir": MtebBackendBenchmarkSource("beir", BEIR_URL),
     "mteb_v2": MtebV2Source(),
     "vidore_v3": ViDoReV3Source(),
     "mteb_v2_crossencoder": MtebV2CrossEncoderSource(),

@@ -25,14 +25,14 @@ as before.
 
 from __future__ import annotations
 
-BOARD_ALIASES_VERSION = "2026-11-26"
+BOARD_ALIASES_VERSION = "2026-12-25"
 
 BOARD_ALIASES: dict[str, dict[str, str]] = {
     # AgentSet embeddings leaderboard (Elo, 18 models; results/benchmarks.json).
-    # Mapped: 7 of 18 rows are OR-servable today.
+    # Mapped: 7 of 18 rows are OR-servable today (Voyage AI moved under mongodb/).
     "agentset_elo": {
         "gemini-embedding-2": "google/gemini-embedding-2",
-        "voyage-4": "voyageai/voyage-4",
+        "voyage-4": "mongodb/voyage-4",
         "openai-text-embedding-3-large": "openai/text-embedding-3-large",
         "openai-text-embedding-3-small": "openai/text-embedding-3-small",
         "qwen3-embedding-8b-deepinfra": "qwen/qwen3-embedding-8b",
@@ -46,16 +46,18 @@ BOARD_ALIASES: dict[str, dict[str, str]] = {
         "cohere-rerank-4-pro": "cohere/rerank-4-pro",
         "cohere-rerank-4-fast": "cohere/rerank-4-fast",
         "cohere-rerank-3-5": "cohere/rerank-v3.5",
-        "voyage-ai-rerank-2-5": "voyageai/rerank-2.5",
-        "voyage-ai-rerank-2-5-lite": "voyageai/rerank-2.5-lite",
+        "voyage-ai-rerank-2-5": "mongodb/rerank-2.5",
+        "voyage-ai-rerank-2-5-lite": "mongodb/rerank-2.5-lite",
         "qwen3-reranker-8b": "qwen/qwen3-reranker-8b",
     },
-    # 11/2026 boards: join via uniqueness-gated ladder (explicit overrides
+    # 12/2026 boards: join via uniqueness-gated ladder (explicit overrides
     # added here whenever display names cannot disambiguate).
     "aa_decision_index_v2_1": {},
     "s1mb": {},
     "system_one_bench": {},
     "rteb_holdout": {},
+    "rteb_health_v1": {},
+    "beir": {},
     "mteb_v2": {},
     "vidore_v3": {},
     "mteb_v2_crossencoder": {},
@@ -67,6 +69,21 @@ BOARD_ALIASES: dict[str, dict[str, str]] = {
     "openvlm": {},
     "livebench_v2_agentic": {},
     "scale_agentic": {},
+    "arena_non_english": {},
+    "arena_creative_writing": {},
+    "arena_if": {},
+    "arena_healthcare": {},
+    "arena_factuality": {},
+    "arena_vision": {},
+    "arena_vision_ocr": {},
+    "arena_document": {},
+    "vals_index": {},
+    "vals_medcode": {},
+    "vals_multimodal_index": {},
+    "vals_terminal_bench": {},
+    "vals_swebench": {},
+    "mmmu_pro": {},
+    "ifbench": {},
     # WMT25 General MT preliminary ranking (arXiv 2508.14909v2, mean AutoRank
     # across 31 language pairs). Only systems verifiably present on today's OR
     # text catalog are mapped; anonymous baselines (ONLINE-*), team systems
@@ -137,3 +154,35 @@ BOARD_ALIASES: dict[str, dict[str, str]] = {
 # Unmatched-name reports are capped so a fully renamed board cannot bloat the
 # snapshot; the count of the remainder is recorded alongside.
 UNMATCHED_REPORT_LIMIT = 40
+
+# Explicit Neon AI Gateway hyphenated model slug -> canonical OpenRouter-compatible
+# model slug mapping so leaderboard scores join onto Neon gateway routes without
+# losing precision to hyphen/dot differences or bare Neon canonical_slug fields.
+NEON_MODEL_ALIASES: dict[str, str] = {
+    "amazon-ergo-1-0": "amazon/ergo-1.0",
+    "bge-large-en": "baai/bge-large-en-v1.5",
+    "deepseek-v4-1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-v4-1-flash-1017-fast": "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek-v4-1-flash-1214-fast": "deepseek/deepseek-v4.1-flash-1214",
+    "gemma-3-12b": "google/gemma-3-12b-it",
+    "glm-5-2": "z-ai/glm-5.2",
+    "glm-5-3": "z-ai/glm-5.3",
+    "glm-5-3-flash": "z-ai/glm-5.3-flash",
+    "glm-5-4": "z-ai/glm-5.4",
+    "gpt-oss-120b": "openai/gpt-oss-120b",
+    "gpt-oss-20b": "openai/gpt-oss-20b",
+    "grok-4-6": "x-ai/grok-4.6",
+    "grok-4-7": "x-ai/grok-4.7",
+    "gte-large-en": "thenlper/gte-large",
+    "kimi-k3": "moonshotai/kimi-k3",
+    "kimi-k3-1-pro": "moonshotai/kimi-k3.1-pro",
+    "kimi-k3-1-pro-fast": "moonshotai/kimi-k3.1-pro",
+    "llama-4-maverick": "meta-llama/llama-4-maverick",
+    "meta-llama-3-1-8b-instruct": "meta-llama/llama-3.1-8b-instruct",
+    "meta-llama-3-3-70b-instruct": "meta-llama/llama-3.3-70b-instruct",
+    "qwen3-embedding-0-6b": "qwen/qwen3-embedding-0.6b",
+    "qwen3-next-80b-a3b-instruct": "qwen/qwen3-next-80b-a3b-instruct",
+    "qwen35-122b-a10b": "qwen/qwen3.5-122b-a10b",
+    "typesafeai-jev-1-14-0": "typesafe/jev-1.14",
+    "typesafeai-jev-1-16-0": "typesafe/jev-1.16",
+}

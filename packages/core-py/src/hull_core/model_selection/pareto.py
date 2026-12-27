@@ -37,9 +37,15 @@ def _dominates(a: ModelCandidate, b: ModelCandidate) -> bool:
     return a.quality > b.quality + tol or effective_cost(a) < effective_cost(b)
 
 
+def _known_cost(cand: ModelCandidate) -> float | None:
+    if cand.effective_task_cost_1m is not None:
+        return cand.effective_task_cost_1m
+    return cand.effective_cash_cost_1m if cand.effective_cash_cost_1m is not None else cand.cost_1m_blended
+
+
 def frontier(candidates: list[ModelCandidate]) -> list[ModelCandidate]:
-    """Non-dominated set among cost-known candidates, sorted by cost ascending."""
-    known = [c for c in candidates if c.cost_1m_blended is not None]
+    """Non-dominated set among cost-known candidates, sorted by effective cost ascending."""
+    known = [c for c in candidates if _known_cost(c) is not None]
     result = []
     for c in known:
         for other in known:
@@ -47,7 +53,7 @@ def frontier(candidates: list[ModelCandidate]) -> list[ModelCandidate]:
                 break
         else:
             result.append(c)
-    return sorted(result, key=lambda c: (c.cost_1m_blended, -c.quality))
+    return sorted(result, key=lambda c: (effective_cost(c), -c.quality))
 
 
 def assign_pareto_ranks(candidates: list[ModelCandidate]) -> None:
@@ -61,7 +67,8 @@ def assign_pareto_ranks(candidates: list[ModelCandidate]) -> None:
 
 
 def knee_point(front: list[ModelCandidate]) -> ModelCandidate | None:
-    """Max perpendicular distance to the chord (cheapest <-> best quality).
+    """Max signed distance above the chord (cheapest <-> best quality) in
+    log-cost / quality space, both scaled to [0, 1].
 
     Frontier < 3 points: 1 point -> itself; 2 points -> the cheaper one (knee
     is undefined, default to thrift).
@@ -74,16 +81,31 @@ def knee_point(front: list[ModelCandidate]) -> ModelCandidate | None:
     best = max(front, key=lambda c: c.quality)
     if cheapest is best:
         return cheapest
-    x0, y0 = effective_cost(cheapest), cheapest.quality
-    x1, y1 = effective_cost(best), best.quality
+    # Scale cost (log10) and quality to [0, 1] so neither axis swamps the other,
+    # then take the point furthest above the chord from the cheapest to the best.
+    xs = {id(c): math.log10(effective_cost(c) + 0.01) for c in front}
+    qs = {id(c): c.quality for c in front}
+    x_lo, x_hi = min(xs.values()), max(xs.values())
+    q_lo, q_hi = min(qs.values()), max(qs.values())
+    if x_hi - x_lo < 1e-9 or q_hi - q_lo < 1e-9:
+        return cheapest
+
+    def _nx(c: ModelCandidate) -> float:
+        return (xs[id(c)] - x_lo) / (x_hi - x_lo)
+
+    def _ny(c: ModelCandidate) -> float:
+        return (qs[id(c)] - q_lo) / (q_hi - q_lo)
+
+    x0, y0 = _nx(cheapest), _ny(cheapest)
+    x1, y1 = _nx(best), _ny(best)
     dx, dy = x1 - x0, y1 - y0
     norm = math.hypot(dx, dy)
     if norm == 0:
         return cheapest
 
     def _dist(c: ModelCandidate) -> float:
-        # perpendicular distance from the point to the line through (x0,y0)-(x1,y1)
-        return abs(dy * (effective_cost(c) - x0) - dx * (c.quality - y0)) / norm
+        # signed distance above the chord (positive = more quality than the straight cost/quality trade)
+        return (dx * (_ny(c) - y0) - dy * (_nx(c) - x0)) / norm
 
     return max(front, key=_dist)
 
@@ -107,10 +129,15 @@ def quadrants(candidates: list[ModelCandidate]) -> dict[str, list[ModelCandidate
 
 def _rank_q_over_cost(cands: list[ModelCandidate]) -> list[ModelCandidate]:
     """Rank by q/c, tiebreak on OR task-spend share."""
+
+    def _ratio(c: ModelCandidate) -> float:
+        cost = _known_cost(c)
+        return c.quality / cost if cost is not None and cost > 0 else math.inf
+
     return sorted(
         cands,
         key=lambda c: (
-            -(c.quality / c.cost_1m_blended if c.cost_1m_blended is not None and c.cost_1m_blended > 0 else math.inf),
+            -_ratio(c),
             -(c.or_task_spend_share or 0.0),
         ),
     )
@@ -121,10 +148,10 @@ def pick(candidates: list[ModelCandidate], strategy: Strategy = "knee") -> Model
     if not candidates:
         return None
     if strategy == "cheapest":
-        known = [c for c in candidates if c.cost_1m_blended is not None]
+        known = [c for c in candidates if _known_cost(c) is not None]
         if not known:
             return None
-        return min(known, key=lambda c: (c.cost_1m_blended, -c.quality))
+        return min(known, key=lambda c: (effective_cost(c), -c.quality))
     front = frontier(candidates)
     if not front:
         return None

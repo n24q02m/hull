@@ -114,14 +114,19 @@ class ModelRegistry:
         or_slug: str,
         *,
         candidate: ModelCandidate | None = None,
+        provider: str | None = None,
         tiers: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Promote an OR-listed challenger to runtime primary.
+        """Promote a catalog-listed challenger to runtime primary.
 
-        Uses ``openrouter_slug`` as primary key (no longer generates ``litellm_id``
-        for new entries; legacy entries matched by ``openrouter_slug`` or
-        ``incumbent_or_slug(litellm_id)``).
+        Uses ``openrouter_slug`` as primary key and preserves the candidate's
+        ``provider`` (default ``"openrouter"`` for backward compatibility).
         """
+        resolved_provider = (
+            provider
+            if provider is not None
+            else (candidate.provider if candidate is not None and candidate.provider else "openrouter")
+        )
         entry = next(
             (
                 m
@@ -134,7 +139,7 @@ class ModelRegistry:
             entry = {
                 "openrouter_slug": or_slug,
                 "display_name": (candidate.name if candidate and candidate.name else or_slug.split("/", 1)[-1]),
-                "provider": "openrouter",
+                "provider": resolved_provider,
                 "input_modalities": list(candidate.modalities) if candidate and candidate.modalities else ["text"],
                 "supports_structured_output": (
                     "structured_outputs" in candidate.supported_parameters if candidate else True
@@ -146,7 +151,10 @@ class ModelRegistry:
             self.models.append(entry)
         else:
             entry["openrouter_slug"] = or_slug
-            entry.setdefault("provider", "openrouter")
+            if provider is not None or (candidate is not None and candidate.provider):
+                entry["provider"] = resolved_provider
+            else:
+                entry.setdefault("provider", "openrouter")
         if candidate is not None:
             raw_pricing: Any = candidate.raw.get("pricing")
             pricing: dict[str, Any] = raw_pricing if isinstance(raw_pricing, dict) else {}
@@ -180,6 +188,8 @@ def incumbent_or_slug(litellm_id: str) -> str | None:
         return None
     if provider == "openrouter":
         return model
+    if provider == "neon":
+        return f"neon/{model}"
     if provider == "xai":
         return f"x-ai/{model}"
     if provider in ("vertex_express", "vertex_ai", "gemini"):

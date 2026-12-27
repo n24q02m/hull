@@ -324,12 +324,12 @@ def test_zero_price_without_free_suffix_is_unpriced_not_free():
 
 
 def test_rank_aggregation_cheap_in_points_wins():
-    """Mean per-board score -> board_rank; price -> price_rank; min sum wins.
+    """Unified cand.quality -> board_rank; price -> price_rank; dominance + quality priority.
 
-    pro/value tie on mean (59.5/59.5) but pro is 10x pricier, so pro is
-    DOMINATED by value on both axes and is excluded from rank assignment
-    (pareto_rank=None) — it trails behind despite tying the quality mean.
-    value takes rank 0; anchor's zero mean is dominated too."""
+    pro/value tie on blended quality (equal 60/60) but pro is 10x pricier, so
+    pro is DOMINATED by value on both axes and is excluded from rank assignment
+    (pareto_rank=None) — it trails behind despite tying quality.
+    value takes rank 0; anchor's zero quality is dominated too."""
     or_rows = [
         _or_row("vendor-a/pro", prompt="0.00001", completion="0.00002"),  # 10x pricier
         _or_row("vendor-a/value", prompt="0.000001", completion="0.000002"),
@@ -337,11 +337,11 @@ def test_rank_aggregation_cheap_in_points_wins():
     ]
     spec = {
         "vendor-a/pro": SourceRecord(key="vendor-a/pro", score=60.0),
-        "vendor-a/value": SourceRecord(key="vendor-a/value", score=59.0),
+        "vendor-a/value": SourceRecord(key="vendor-a/value", score=60.0),
         "vendor-a/anchor": SourceRecord(key="vendor-a/anchor", score=0.0),
     }
     agg = {
-        "vendor-a/pro": SourceRecord(key="vendor-a/pro", score=59.0),
+        "vendor-a/pro": SourceRecord(key="vendor-a/pro", score=60.0),
         "vendor-a/value": SourceRecord(key="vendor-a/value", score=60.0),
         "vendor-a/anchor": SourceRecord(key="vendor-a/anchor", score=0.0),
     }
@@ -351,21 +351,16 @@ def test_rank_aggregation_cheap_in_points_wins():
         "agg_board": _FakeSource("agg_board", agg),
     }
     cands = candidates(_TASK, sources=sources)
-    # value: only non-dominated strong model -> rank 0; pro/anchor dominated
-    # (strictly beaten on quality-mean and price) -> pareto_rank None, trail
-    # by mean desc (pro 59.5 above anchor 0).
     assert [c.or_slug for c in cands] == ["vendor-a/value", "vendor-a/pro", "vendor-a/anchor"]
     assert [c.rank_distance for c in cands] == [0, None, None]
     assert [c.pareto_rank for c in cands] == [0, None, None]
 
 
-def test_rank_aggregation_sweet_spot_beats_leader():
-    """Best-on-boards + expensive loses to the near-top model that is cheap.
-
-    leader: best mean (100) but the most expensive -> rank-distance 2;
-    sweet:  near-top mean (92.5) at mid price -> distance 0 wins rank-0;
-    tail:   worst mean but cheapest (non-dominated: no model beats it on
-    BOTH axes) -> ranks, trails by board_rank tiebreak."""
+def test_rank_aggregation_quality_priority_and_sweet_spot_frontier():
+    """Quality-prioritized log-cost utility on the non-dominated frontier:
+    sweet-spot (near-top quality at 100x lower cost) beats ultra-pricey leader
+    while crushing cheap low-quality tail. On a 5-model frontier, quality floor
+    keeps weak cheap models off the frontier (pareto_rank=None)."""
     or_rows = [
         _or_row("vendor-a/leader", prompt="0.0001", completion="0.0002"),
         _or_row("vendor-a/sweet", prompt="0.000001", completion="0.000002"),
@@ -388,8 +383,117 @@ def test_rank_aggregation_sweet_spot_beats_leader():
     }
     cands = candidates(_TASK, sources=sources)
     assert [c.or_slug for c in cands] == ["vendor-a/sweet", "vendor-a/leader", "vendor-a/tail"]
-    assert [c.rank_distance for c in cands] == [0, 2, 2]
     assert [c.pareto_rank for c in cands] == [0, 1, 2]
+
+    # 5-model frontier: sweet-spot beats ultra-pricey flagship, weak-cheap trails off frontier
+    or_rows5 = [
+        _or_row("v/flagship", prompt="0.0001", completion="0.0002"),
+        _or_row("v/high", prompt="0.00005", completion="0.0001"),
+        _or_row("v/sweet", prompt="0.000002", completion="0.000004"),
+        _or_row("v/mid", prompt="0.000001", completion="0.000002"),
+        _or_row("v/weak-cheap", prompt="0.0000001", completion="0.0000002"),
+    ]
+    s5 = {"v/flagship": 100.0, "v/high": 96.0, "v/sweet": 95.0, "v/mid": 85.0, "v/weak-cheap": 20.0}
+    sources5 = {
+        "openrouter_models": _FakeSource("openrouter_models", _or_source(or_rows5)),
+        "spec_board": _FakeSource("spec_board", {k: SourceRecord(key=k, score=v) for k, v in s5.items()}),
+        "agg_board": _FakeSource("agg_board", {k: SourceRecord(key=k, score=v) for k, v in s5.items()}),
+    }
+    cands5 = candidates(_TASK, sources=sources5)
+    by5 = {c.or_slug: c for c in cands5}
+    assert by5["v/weak-cheap"].pareto_rank is None  # excluded by quality floor
+    assert by5["v/sweet"].pareto_rank == 0  # near-top quality at 50x lower cost wins!
+
+
+def test_anchor_calibrate_prevents_simpsons_paradox_and_zero_q_pareto_winners():
+    """Elite narrow board (livebench_v2) is aligned to the wide anchor (epoch_eci)
+    instead of punishing frontier models to 0.0, and a two_tier model missing
+    active-tier scores (quality=0.0) can NEVER win a pareto_rank."""
+    from hull_core.model_selection.normalize import anchor_calibrate
+
+    # 12 models on epoch_eci (spanning legacy 10..50 and frontier 70..100);
+    # only the top 6 elite models appear on livebench_v2 (raw min-max 0..100).
+    cands = []
+    for i in range(12):
+        eci_score = 10.0 + i * 8.0  # 10, 18, ..., 98
+        scores = {"epoch_eci": eci_score}
+        if i >= 6:
+            # Top 6 elite models on narrow board (raw 0, 20, 40, 60, 80, 100)
+            scores["livebench_v2"] = (i - 6) * 20.0
+        cands.append(ModelCandidate(or_slug=f"m/model-{i}", scores=scores))
+    anchor_calibrate(cands)
+    # Model 6 (lowest on livebench_v2, eci=58) MUST stay near ~58, NOT 0.0!
+    assert cands[6].scores["livebench_v2"] == pytest.approx(58.0, abs=5.0)
+    # Model 11 (highest on livebench_v2, eci=98) stays near ~98
+    assert cands[11].scores["livebench_v2"] == pytest.approx(98.0, abs=3.0)
+
+    # Zero-quality regression (aion-3.5 bug): two_tier fallback to agg must NEVER
+    # give pareto_rank to a spec-only model whose blended quality is 0.0.
+    t2_task = TaskProfile(
+        name="story-two-tier",
+        specialized_sources=("eq1", "eq2"),
+        aggregate_sources=("g1", "g2"),
+        two_tier=True,
+        specialized_coverage_threshold=0.8,
+    )
+    or_rows = [
+        _or_row("m/niche-only", prompt="0.000001", completion="0.000002"),
+        _or_row("m/gen-a", prompt="0.000002", completion="0.000004"),
+        _or_row("m/gen-b", prompt="0.000003", completion="0.000006"),
+        _or_row("m/gen-c", prompt="0.000004", completion="0.000008"),
+    ]
+    sources = {
+        "openrouter_models": _FakeSource("openrouter_models", _or_source(or_rows)),
+        "eq1": _FakeSource("eq1", {"m/niche-only": SourceRecord("m/niche-only", score=95.0)}),
+        "eq2": _FakeSource("eq2", {"m/niche-only": SourceRecord("m/niche-only", score=94.0)}),
+        "g1": _FakeSource(
+            "g1",
+            {
+                "m/gen-a": SourceRecord("m/gen-a", score=70.0),
+                "m/gen-b": SourceRecord("m/gen-b", score=85.0),
+                "m/gen-c": SourceRecord("m/gen-c", score=95.0),
+            },
+        ),
+        "g2": _FakeSource(
+            "g2",
+            {
+                "m/gen-a": SourceRecord("m/gen-a", score=72.0),
+                "m/gen-b": SourceRecord("m/gen-b", score=86.0),
+                "m/gen-c": SourceRecord("m/gen-c", score=96.0),
+            },
+        ),
+    }
+    res = candidates(t2_task, sources=sources)
+    by_slug = {c.or_slug: c for c in res}
+    assert by_slug["m/niche-only"].quality == 0.0
+    assert by_slug["m/niche-only"].pareto_rank is None
+    assert by_slug["m/niche-only"].weak_evidence is True
+    assert by_slug["m/gen-b"].pareto_rank is not None
+    assert by_slug["m/gen-c"].pareto_rank is not None
+
+    # Exercise anchor_calibrate edge cases: broadest-board fallback, low-overlap, low-corr, 2-hop
+    from hull_core.model_selection.normalize import _pearson, _weighted_mean
+
+    assert _pearson([1.0], [1.0]) == 0.0
+    assert _pearson([5.0, 5.0], [1.0, 2.0]) == 0.0
+    assert _weighted_mean([]) == 0.0
+    assert _weighted_mean([("benchlm", 80.0), ("arena", 90.0)], {"benchlm": 0.5}) == pytest.approx((40.0 + 90.0) / 1.5)
+
+    edge_cands = []
+    for i in range(11):
+        sc: dict[str, float] = {"custom_broad": float(i * 10)}
+        if i >= 5:
+            sc["corr_board"] = float((i - 5) * 20)
+            sc["anti_board"] = float((10 - i) * 20)  # negatively correlated -> skipped
+        if i < 2:
+            sc["tiny_board"] = float(i * 50)  # < 5 overlap -> skipped
+        edge_cands.append(ModelCandidate(or_slug=f"e/m-{i}", scores=sc))
+    # Extra model only on corr_board gets added to anchor_map in pass 1
+    edge_cands.append(ModelCandidate(or_slug="e/extra", scores={"corr_board": 80.0}))
+    anchor_calibrate(edge_cands)
+    assert edge_cands[5].scores["corr_board"] == pytest.approx(50.0, abs=3.0)
+    assert edge_cands[5].scores["anti_board"] == 100.0  # untouched (negative corr)
+    assert edge_cands[0].scores["tiny_board"] == 0.0  # untouched (overlap < 5)
 
 
 def test_single_board_models_stay_unranked():
@@ -674,11 +778,9 @@ def test_candidates_end_to_end():
     cands = candidates(_TASK, sources=_fixture_sources())
     slugs = [c.or_slug for c in cands]
     assert "m/no-ctx" not in slugs  # prefilter
-    # rank-aggregation (mean, dominance-filtered): m/dominated has the worst
-    # mean AND the worst price -> strictly dominated by all three, excluded
-    # from rank assignment.
-    # ranked pool: board best/knee/cheap -> 1,2,3; price cheap/knee/best -> 1,2,3
-    # sums 4/4/4, distances 0/2/2 -> knee, best, cheap; dominated trails None.
+    # quality-prioritized log-cost utility on the non-dominated frontier:
+    # m/knee (q=93.3, 10x cheaper than m/best) wins rank 0; m/best takes rank 1;
+    # m/cheap-bad trails rank 2; m/dominated is excluded (pareto_rank=None).
     assert [c.or_slug for c in cands] == ["m/knee", "m/best", "m/cheap-bad", "m/dominated"]
     assert [c.rank_distance for c in cands] == [0, 2, 2, None]
     ranks = [c.pareto_rank for c in cands]

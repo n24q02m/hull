@@ -87,6 +87,13 @@ def test_vals_fixture_parse(fixture, source_name, board):
     assert len(recs) >= 2
     first = next(iter(recs.values()))
     assert first.name and isinstance(first.score, float) and 0 < first.score <= 100
+    if fixture == "vals_medscribe.html":
+        # Regression: must parse Accuracy% (91.43%), NEVER Rank column (1.0)!
+        opus_score = recs["anthropic_claude-opus-5-5"].score
+        grok_score = recs["grok_grok-4.7"].score
+        assert opus_score == pytest.approx(91.43)
+        assert grok_score == pytest.approx(89.38)
+        assert opus_score is not None and grok_score is not None and opus_score > grok_score
     with patch(
         "httpx.Client.get",
         return_value=_resp(content=_fixture(fixture)),

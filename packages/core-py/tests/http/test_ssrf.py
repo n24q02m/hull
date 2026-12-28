@@ -53,12 +53,29 @@ def test_rejects_missing_hostname():
         "0.0.0.0",
         "224.0.0.1",  # multicast
         "::ffff:10.0.0.1",  # IPv4-mapped IPv6
+        "2002:0a00:0001::",  # 6to4 -> 10.0.0.1
+        "2002:7f00:0001::",  # 6to4 -> 127.0.0.1
+        "2001:0000:0a00:0001::",  # Teredo server -> 10.0.0.1
+        "2001:0000:4136:e378:8000:63bf:f5ff:fffe",  # Teredo client -> ~10.0.0.1
+        "2001:0000:4136:e378:8000:63bf:80ff:fffe",  # Teredo client -> ~127.0.0.1
+        "64:ff9b::127.0.0.1",  # NAT64 well-known -> 127.0.0.1
+        "64:ff9b::169.254.169.254",  # NAT64 well-known -> metadata
+        "64:ff9b:1::10.0.0.1",  # NAT64 local-use -> 10.0.0.1
+        "::ffff:0:127.0.0.1",  # SIIT IPv4-translated -> 127.0.0.1
+        "::ffff:0:10.0.0.1",  # SIIT IPv4-translated -> 10.0.0.1
+        "::127.0.0.1",  # deprecated IPv4-compatible -> 127.0.0.1
+        "::10.0.0.1",  # deprecated IPv4-compatible -> 10.0.0.1
     ],
 )
 def test_blocks_private_ips_by_default(monkeypatch, ip):
     monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo(ip))
     with pytest.raises(SSRFBlockedError):
         validate_url_and_get_ip("https://evil.example.com/")
+
+
+def test_allows_public_ipv6(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo("2606:4700:4700::1111"))
+    assert validate_url_and_get_ip("https://example.com/") == "2606:4700:4700::1111"
 
 
 def test_blocks_loopback_by_default(monkeypatch):

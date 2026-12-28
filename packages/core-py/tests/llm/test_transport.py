@@ -582,7 +582,7 @@ def test_sync_completion_streaming_post_errors_and_text_helpers():
             transport=httpx.MockTransport(always_connect_fail),
         )
 
-    with pytest.raises(TransportHTTPError, match="transport error: down"):
+    with pytest.raises(TransportHTTPError, match=r"transport error \(ConnectError\): down"):
         completion_text(
             model="z-ai/glm-5",
             messages=[{"role": "user", "content": "6"}],
@@ -683,7 +683,7 @@ async def test_async_error_fallback_stream_and_endpoint_edge_cases():
         transport=httpx.MockTransport(direct_conn_fail),
     )
     assert isinstance(all_gw_fail_stream, AsyncCompletionStream)
-    with pytest.raises(TransportHTTPError, match="stream error: boom"):
+    with pytest.raises(TransportHTTPError, match=r"stream error \(ConnectError\): boom"):
         _ = [chunk async for chunk in all_gw_fail_stream]
 
     with pytest.raises(TransportHTTPError, match="transport error"):
@@ -694,7 +694,7 @@ async def test_async_error_fallback_stream_and_endpoint_edge_cases():
             transport=httpx.MockTransport(direct_conn_fail),
         )
 
-    with pytest.raises(TransportHTTPError, match="transport error: boom"):
+    with pytest.raises(TransportHTTPError, match=r"transport error \(ConnectError\): boom"):
         await acompletion(
             model="z-ai/glm-5",
             messages=[{"role": "user", "content": "e5"}],
@@ -1111,3 +1111,217 @@ async def test_neon_systemone_routes_to_typesafe_v1_systemone_and_enforces_zdr()
         assert resp_sync.answers["tier"]["choice"] == "balanced"
         assert resp_sync.usage_metrics.zdr_enforced is True
         assert str(seen[1].url) == "https://br-demo.ai.us-east-2.aws.neon.tech/typesafe/v1/systemone"
+
+
+@pytest.mark.asyncio
+async def test_borrowed_async_transport_not_closed_under_concurrent_streams():
+    import asyncio
+
+    class _TrackingAsyncTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.closed = False
+            self.aclose_count = 0
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self._all_entered = asyncio.Event()
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if self.closed:
+                raise RuntimeError("shared transport was closed while in use")
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            if self.in_flight == 5:
+                self._all_entered.set()
+            await asyncio.wait_for(self._all_entered.wait(), timeout=2.0)
+            try:
+                if self.closed:
+                    raise RuntimeError("shared transport closed mid-flight")
+                idx = json.loads(request.content)["messages"][0]["content"]
+                return _sse_response([{"choices": [{"delta": {"content": f"ok-{idx}"}}]}])
+            finally:
+                self.in_flight -= 1
+
+        async def aclose(self) -> None:
+            self.closed = True
+            self.aclose_count += 1
+
+    shared = _TrackingAsyncTransport()
+
+    async def _run_one(i: int) -> str:
+        stream = await acompletion(
+            model="z-ai/glm-5",
+            messages=[{"role": "user", "content": str(i)}],
+            api_key="sk-test",
+            stream=True,
+            transport=shared,
+        )
+        assert isinstance(stream, AsyncCompletionStream)
+        _ = [chunk async for chunk in stream]
+        return stream.collected_text
+
+    results = await asyncio.gather(*[_run_one(i) for i in range(5)])
+    assert results == [f"ok-{i}" for i in range(5)]
+    assert shared.max_in_flight == 5
+    assert shared.closed is False
+    assert shared.aclose_count == 0
+
+    # Non-streaming borrowed transport must also remain open.
+    class _TrackingNonStreamAsync(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.aclose_count = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return _json_response({"choices": [{"message": {"content": "ns-ok"}}]})
+
+        async def aclose(self) -> None:
+            self.aclose_count += 1
+
+    ns_shared = _TrackingNonStreamAsync()
+    ns_resp = await acompletion(
+        model="z-ai/glm-5",
+        messages=[{"role": "user", "content": "ns"}],
+        api_key="sk-test",
+        transport=ns_shared,
+    )
+    assert isinstance(ns_resp, CompletionResponse)
+    assert ns_resp.choices[0].message.content == "ns-ok"
+    assert ns_shared.aclose_count == 0
+
+
+def test_borrowed_sync_transport_not_closed_and_owned_transport_closes():
+    class _TrackingSyncTransport(httpx.BaseTransport):
+        def __init__(self, *, streaming: bool = False) -> None:
+            self.close_count = 0
+            self.streaming = streaming
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            if self.streaming:
+                return _sse_response([{"choices": [{"delta": {"content": "sync-s"}}]}])
+            return _json_response({"choices": [{"message": {"content": "sync-ok"}}]})
+
+        def close(self) -> None:
+            self.close_count += 1
+
+    shared_post = _TrackingSyncTransport()
+    assert (
+        completion_text(
+            model="z-ai/glm-5",
+            messages=[{"role": "user", "content": "1"}],
+            api_key="sk-test",
+            transport=shared_post,
+        )
+        == "sync-ok"
+    )
+    assert shared_post.close_count == 0
+
+    shared_stream = _TrackingSyncTransport(streaming=True)
+    stream = completion(
+        model="z-ai/glm-5",
+        messages=[{"role": "user", "content": "2"}],
+        api_key="sk-test",
+        stream=True,
+        transport=shared_stream,
+    )
+    assert isinstance(stream, SyncCompletionStream)
+    _ = list(stream)
+    assert stream.collected_text == "sync-s"
+    assert shared_stream.close_count == 0
+
+    owned_sync = _TrackingSyncTransport()
+    with patch("hull_core.llm.transport.SyncSSRFSafeTransport", return_value=owned_sync):
+        assert (
+            completion_text(
+                model="z-ai/glm-5",
+                messages=[{"role": "user", "content": "3"}],
+                api_key="sk-test",
+                transport=None,
+            )
+            == "sync-ok"
+        )
+    assert owned_sync.close_count == 1
+
+    owned_sync_stream = _TrackingSyncTransport(streaming=True)
+    with patch("hull_core.llm.transport.SyncSSRFSafeTransport", return_value=owned_sync_stream):
+        s2 = completion(
+            model="z-ai/glm-5",
+            messages=[{"role": "user", "content": "4"}],
+            api_key="sk-test",
+            stream=True,
+            transport=None,
+        )
+        assert isinstance(s2, SyncCompletionStream)
+        _ = list(s2)
+    assert owned_sync_stream.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_owned_async_transport_closes_and_empty_read_error_surfaces_type_name():
+    class _OwnedAsync(httpx.AsyncBaseTransport):
+        def __init__(self, *, streaming: bool = False) -> None:
+            self.aclose_count = 0
+            self.streaming = streaming
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if self.streaming:
+                return _sse_response([{"choices": [{"delta": {"content": "owned-s"}}]}])
+            return _json_response({"choices": [{"message": {"content": "owned-ok"}}]})
+
+        async def aclose(self) -> None:
+            self.aclose_count += 1
+
+    owned_ns = _OwnedAsync()
+    with patch("hull_core.llm.transport.AsyncSSRFSafeTransport", return_value=owned_ns):
+        assert (
+            await acompletion_text(
+                model="z-ai/glm-5",
+                messages=[{"role": "user", "content": "1"}],
+                api_key="sk-test",
+                transport=None,
+            )
+            == "owned-ok"
+        )
+    assert owned_ns.aclose_count == 1
+
+    owned_s = _OwnedAsync(streaming=True)
+    with patch("hull_core.llm.transport.AsyncSSRFSafeTransport", return_value=owned_s):
+        st = await acompletion(
+            model="z-ai/glm-5",
+            messages=[{"role": "user", "content": "2"}],
+            api_key="sk-test",
+            stream=True,
+            transport=None,
+        )
+        assert isinstance(st, AsyncCompletionStream)
+        _ = [chunk async for chunk in st]
+        assert st.collected_text == "owned-s"
+    assert owned_s.aclose_count == 1
+
+    def empty_read_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadError("", request=request)
+
+    err_stream = await acompletion(
+        model="z-ai/glm-5",
+        messages=[{"role": "user", "content": "e"}],
+        api_key="sk-test",
+        stream=True,
+        transport=httpx.MockTransport(empty_read_error),
+    )
+    assert isinstance(err_stream, AsyncCompletionStream)
+    with pytest.raises(TransportHTTPError, match=r"stream error \(ReadError\):"):
+        _ = [chunk async for chunk in err_stream]
+
+    with pytest.raises(TransportHTTPError, match=r"transport error \(ReadError\):"):
+        await acompletion(
+            model="z-ai/glm-5",
+            messages=[{"role": "user", "content": "e2"}],
+            api_key="sk-test",
+            transport=httpx.MockTransport(empty_read_error),
+        )
+
+    with pytest.raises(TransportHTTPError, match=r"transport error \(ReadError\):"):
+        completion(
+            model="z-ai/glm-5",
+            messages=[{"role": "user", "content": "e3"}],
+            api_key="sk-test",
+            transport=httpx.MockTransport(empty_read_error),
+        )

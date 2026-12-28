@@ -591,6 +591,32 @@ class SyncCompletionStream:
             self._close_fn()
 
 
+class _BorrowedAsyncTransport(httpx.AsyncBaseTransport):
+    """Wrap a caller-supplied async transport so per-call AsyncClient exits never close it."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _BorrowedSyncTransport(httpx.BaseTransport):
+    """Wrap a caller-supplied sync transport so per-call Client exits never close it."""
+
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        return None
+
+
 async def _apost_json(
     *,
     base_url: str,
@@ -615,7 +641,11 @@ async def _apost_json(
     last_exc: Exception | None = None
     for target_base, target_headers, is_gw in targets:
         url = _endpoint_url(target_base, path)
-        tx = transport if transport is not None else AsyncSSRFSafeTransport(allow_loopback=allow_loopback)
+        tx = (
+            _BorrowedAsyncTransport(transport)
+            if transport is not None
+            else AsyncSSRFSafeTransport(allow_loopback=allow_loopback)
+        )
         try:
             async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
                 resp = await client.post(url, headers=target_headers, json=payload)
@@ -624,7 +654,7 @@ async def _apost_json(
             if is_gw:
                 circuit_breaker.record_failure()
                 continue
-            raise TransportHTTPError(502, f"transport error: {exc}", url=url) from exc
+            raise TransportHTTPError(502, f"transport error ({type(exc).__name__}): {exc}", url=url) from exc
 
         if resp.status_code in _GATEWAY_TRIP_STATUSES and is_gw:
             circuit_breaker.record_failure()
@@ -667,7 +697,11 @@ def _post_json(
     last_exc: Exception | None = None
     for target_base, target_headers, is_gw in targets:
         url = _endpoint_url(target_base, path)
-        tx = transport if transport is not None else SyncSSRFSafeTransport(allow_loopback=allow_loopback)
+        tx = (
+            _BorrowedSyncTransport(transport)
+            if transport is not None
+            else SyncSSRFSafeTransport(allow_loopback=allow_loopback)
+        )
         try:
             with httpx.Client(transport=tx, timeout=timeout) as client:
                 resp = client.post(url, headers=target_headers, json=payload)
@@ -676,7 +710,7 @@ def _post_json(
             if is_gw:
                 circuit_breaker.record_failure()
                 continue
-            raise TransportHTTPError(502, f"transport error: {exc}", url=url) from exc
+            raise TransportHTTPError(502, f"transport error ({type(exc).__name__}): {exc}", url=url) from exc
 
         if resp.status_code in _GATEWAY_TRIP_STATUSES and is_gw:
             circuit_breaker.record_failure()
@@ -757,7 +791,7 @@ async def acompletion(
             last_err: Exception | None = None
             for target_base, target_headers, is_gw in targets:
                 url = _endpoint_url(target_base, "/chat/completions")
-                tx = transport if transport is not None else AsyncSSRFSafeTransport()
+                tx = _BorrowedAsyncTransport(transport) if transport is not None else AsyncSSRFSafeTransport()
                 try:
                     async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
                         async with client.stream("POST", url, headers=target_headers, json=payload) as resp:
@@ -780,7 +814,7 @@ async def acompletion(
                     if is_gw:
                         breaker.record_failure()
                         continue
-                    raise TransportHTTPError(502, f"stream error: {exc}", url=url) from exc
+                    raise TransportHTTPError(502, f"stream error ({type(exc).__name__}): {exc}", url=url) from exc
             if isinstance(last_err, TransportHTTPError):
                 raise last_err
             raise TransportHTTPError(502, f"gateway stream failed: {last_err}")
@@ -852,7 +886,7 @@ def completion(
         target_base = OPENROUTER_API_BASE if (use_gw and breaker.is_open()) else base_url
         target_headers = _strip_cf_aig_headers(headers) if target_base != base_url else headers
         url = _endpoint_url(target_base, "/chat/completions")
-        tx = transport if transport is not None else SyncSSRFSafeTransport()
+        tx = _BorrowedSyncTransport(transport) if transport is not None else SyncSSRFSafeTransport()
         client = httpx.Client(transport=tx, timeout=timeout)
         cm = client.stream("POST", url, headers=target_headers, json=payload)
         resp = cm.__enter__()

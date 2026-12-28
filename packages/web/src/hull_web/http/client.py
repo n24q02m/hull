@@ -68,19 +68,49 @@ socket.getaddrinfo = _pinned_getaddrinfo
 # ---------------------------------------------------------------------------
 
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+_SIIT_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_IPV4_COMPATIBLE = ipaddress.IPv6Network("::/96")
+
+
+def _extract_embedded_ipv4(ip_obj: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """Return all IPv4 addresses embedded inside *ip_obj* transition encodings."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if ip_obj.ipv4_mapped is not None:
+        embedded.append(ip_obj.ipv4_mapped)
+    if ip_obj.sixtofour is not None:
+        embedded.append(ip_obj.sixtofour)
+    if ip_obj.teredo is not None:
+        embedded.extend(ip_obj.teredo)
+    if (
+        ip_obj in _NAT64_WELL_KNOWN
+        or ip_obj in _NAT64_LOCAL_USE
+        or ip_obj in _SIIT_TRANSLATED
+        or (ip_obj in _IPV4_COMPATIBLE and not ip_obj.is_unspecified and not ip_obj.is_loopback)
+    ):
+        embedded.append(ipaddress.IPv4Address(ip_obj.packed[12:16]))
+    return embedded
+
+
 @functools.lru_cache(maxsize=1024)
 def _check_ip_safe(ip_str: str, hostname: str) -> bool:
     """Return True if *ip_str* is a publicly-routable address.
 
     Blocks private (RFC 1918), loopback, link-local (169.254/16),
-    reserved, and multicast addresses.
+    reserved, multicast, and IPv6 transition addresses embedding unsafe IPv4.
     """
     try:
         # Strip IPv6 zone ID (e.g. fe80::1%eth0)
         if "%" in ip_str:
             ip_str = ip_str.split("%")[0]
         ip = ipaddress.ip_address(ip_str)
-        if not ip.is_global or ip.is_multicast:
+        if isinstance(ip, ipaddress.IPv6Address):
+            for v4 in _extract_embedded_ipv4(ip):
+                if v4.is_unspecified or not v4.is_global or v4.is_multicast:
+                    logger.warning("Blocked embedded IPv4 %s in %s for host %s", v4, ip, hostname)
+                    return False
+        if ip.is_unspecified or not ip.is_global or ip.is_multicast:
             logger.warning("Blocked private/unsafe IP: %s for host %s", ip, hostname)
             return False
     except ValueError:

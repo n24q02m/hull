@@ -31,10 +31,37 @@ class SSRFBlockedError(ValueError):
     """Raised when a URL fails SSRF validation."""
 
 
-def _vet_ip(ip_str: str, *, allow_private: bool, allow_loopback: bool) -> None:
-    ip_obj = ipaddress.ip_address(ip_str)
-    if ip_obj.version == 6 and ip_obj.ipv4_mapped:
-        ip_obj = ip_obj.ipv4_mapped
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+_SIIT_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_IPV4_COMPATIBLE = ipaddress.IPv6Network("::/96")
+
+
+def _extract_embedded_ipv4(ip_obj: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """Return all IPv4 addresses embedded inside *ip_obj* transition encodings."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if ip_obj.ipv4_mapped is not None:
+        embedded.append(ip_obj.ipv4_mapped)
+    if ip_obj.sixtofour is not None:
+        embedded.append(ip_obj.sixtofour)
+    if ip_obj.teredo is not None:
+        embedded.extend(ip_obj.teredo)
+    if (
+        ip_obj in _NAT64_WELL_KNOWN
+        or ip_obj in _NAT64_LOCAL_USE
+        or ip_obj in _SIIT_TRANSLATED
+        or (ip_obj in _IPV4_COMPATIBLE and not ip_obj.is_unspecified and not ip_obj.is_loopback)
+    ):
+        embedded.append(ipaddress.IPv4Address(ip_obj.packed[12:16]))
+    return embedded
+
+
+def _vet_single_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool,
+    allow_loopback: bool,
+) -> None:
     # Unconditional: 0.0.0.0 / :: are never a valid dial target, regardless of flags.
     if ip_obj.is_unspecified:
         raise SSRFBlockedError(f"Unspecified address {ip_obj} is not a valid target")
@@ -45,6 +72,17 @@ def _vet_ip(ip_str: str, *, allow_private: bool, allow_loopback: bool) -> None:
     if not ip_obj.is_global or ip_obj.is_multicast:
         if not allow_private:
             raise SSRFBlockedError(f"URL resolves to internal/private address {ip_obj}")
+
+
+def _vet_ip(ip_str: str, *, allow_private: bool, allow_loopback: bool) -> None:
+    ip_obj = ipaddress.ip_address(ip_str)
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        embedded = _extract_embedded_ipv4(ip_obj)
+        if embedded:
+            for v4 in embedded:
+                _vet_single_ip(v4, allow_private=allow_private, allow_loopback=allow_loopback)
+            return
+    _vet_single_ip(ip_obj, allow_private=allow_private, allow_loopback=allow_loopback)
 
 
 def _resolve_and_vet(

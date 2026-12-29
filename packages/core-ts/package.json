@@ -94,5 +94,5 @@
   "engines": {
     "node": ">=22.13.0"
   },
-  "packageManager": "bun@1.4.5"
+  "packageManager": "bun@1.5.0"
 }

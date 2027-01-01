@@ -21,4 +21,4 @@ reason = "orjson 3.11.9 (pinned <3.12.0 to fix PYSEC-2026-4404 / CVE-2026-111186
 [[IgnoredVulns]]
 id = "GHSA-rr9w-vmjp-9cg9"
 ignoreUntil = 2027-03-15
-reason = "pillow 13.0.0 is the latest upstream PyPI release with no fix available for CVE-2026-137940 (ImageMath integer division/modulo hardware exception); direct [web] extra dependency and transitive via crawl4ai 0.9.4; remove once pillow ships a fixed release"
+reason = "pillow 13.0.0 is the latest upstream PyPI release with no fix available for CVE-2026-137940 (ImageMath integer division/modulo hardware exception); direct [web] extra dependency and transitive via crawl4ai 0.9.7; remove once pillow ships a fixed release"
